@@ -1,0 +1,346 @@
+import { useEffect, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
+import { Bold, ChevronDown, Italic, Strikethrough, Underline } from 'lucide-react'
+import {
+  TEXT_COLOR_PALETTE,
+  colorValueToCss,
+  parseCssColor,
+  type RunStyleKey,
+  type RunStylePatch,
+} from '../lib/richText'
+
+export interface ToolbarAnchor {
+  /** 工具栏水平中心（已夹在视口内） */
+  left: number
+  /** placement=above：选区上方锚点（工具栏底边贴住）；below：选区下方锚点（工具栏顶边贴住） */
+  top: number
+  placement: 'above' | 'below'
+}
+
+export interface SelectionStyles {
+  bold: boolean
+  italic: boolean
+  underline: boolean
+  strikethrough: boolean
+  fontSize: number
+  color: string
+}
+
+interface Props {
+  anchor: ToolbarAnchor
+  styles: SelectionStyles
+  swatches: string[]
+  paletteOpen: boolean
+  onTogglePalette: () => void
+  onToggleStyle: (key: RunStyleKey) => void
+  onApplyPatch: (patch: RunStylePatch, restoreFocus: boolean) => void
+  onClearFormat: () => void
+  onRefocus: () => void
+}
+
+const SIZE_OPTIONS = [10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48]
+const TOOLBAR_HEIGHT = 44
+const PALETTE_HEIGHT = 336
+
+function clampAlphaPercent(raw: string): number {
+  const value = parseFloat(raw)
+  if (!Number.isFinite(value)) return 100
+  return Math.max(0, Math.min(100, value))
+}
+
+function preventBlur(e: ReactMouseEvent) {
+  // 保持编辑区焦点与选区，点击按钮/色块不触发失焦提交
+  e.preventDefault()
+}
+
+export function SelectionToolbar({
+  anchor,
+  styles,
+  swatches,
+  paletteOpen,
+  onTogglePalette,
+  onToggleStyle,
+  onApplyPatch,
+  onClearFormat,
+  onRefocus,
+}: Props) {
+  const current = parseCssColor(styles.color)
+  const [hexDraft, setHexDraft] = useState((current?.hex.slice(1) ?? 'FFFFFF').toUpperCase())
+  const [alphaDraft, setAlphaDraft] = useState(String(Math.round((current?.alpha ?? 1) * 100)))
+
+  // 调色板打开或选区颜色变化（点色块、原生取色器等）时同步输入框
+  useEffect(() => {
+    if (!paletteOpen) return
+    const parsed = parseCssColor(styles.color)
+    if (!parsed) return
+    setHexDraft(parsed.hex.slice(1))
+    setAlphaDraft(String(Math.round(parsed.alpha * 100)))
+  }, [paletteOpen, styles.color])
+
+  const validHex = /^[0-9A-F]{6}$/.test(hexDraft)
+  const previewCss = validHex
+    ? colorValueToCss({ hex: `#${hexDraft}`, alpha: clampAlphaPercent(alphaDraft) / 100 })
+    : styles.color
+
+  const roundedSize = Math.round(styles.fontSize)
+  const sizes = SIZE_OPTIONS.includes(roundedSize)
+    ? SIZE_OPTIONS
+    : [...SIZE_OPTIONS, roundedSize].sort((a, b) => a - b)
+
+  const paletteSide: 'above' | 'below' =
+    anchor.placement === 'above'
+      ? anchor.top - TOOLBAR_HEIGHT - 12 >= PALETTE_HEIGHT
+        ? 'above'
+        : 'below'
+      : anchor.top - 12 >= PALETTE_HEIGHT
+        ? 'above'
+        : 'below'
+
+  const applyHex = (hexRaw: string, alphaPercent: number, restoreFocus: boolean) => {
+    const parsed = parseCssColor(hexRaw.startsWith('#') ? hexRaw : `#${hexRaw}`)
+    if (!parsed) return
+    const alpha = Math.max(0, Math.min(1, clampAlphaPercent(String(alphaPercent)) / 100))
+    onApplyPatch({ color: colorValueToCss({ hex: parsed.hex, alpha }) }, restoreFocus)
+  }
+
+  const chooseSwatch = (color: string) => {
+    const parsed = parseCssColor(color)
+    if (!parsed) return
+    const hex = parsed.hex.slice(1)
+    setHexDraft(hex)
+    setAlphaDraft('100')
+    onApplyPatch({ color: colorValueToCss({ hex: parsed.hex, alpha: 1 }) }, true)
+  }
+
+  const commitHexInput = (restoreFocus: boolean) => {
+    if (!validHex) {
+      const parsed = parseCssColor(styles.color)
+      if (parsed) setHexDraft(parsed.hex.slice(1))
+      return
+    }
+    applyHex(hexDraft, clampAlphaPercent(alphaDraft), restoreFocus)
+  }
+
+  const commitAlphaInput = (restoreFocus: boolean) => {
+    if (alphaDraft === '') {
+      const parsed = parseCssColor(styles.color)
+      setAlphaDraft(String(Math.round((parsed?.alpha ?? 1) * 100)))
+      return
+    }
+    const clamped = clampAlphaPercent(alphaDraft)
+    setAlphaDraft(String(Math.round(clamped)))
+    if (validHex) applyHex(hexDraft, clamped, restoreFocus)
+  }
+
+  return (
+    <div data-rich-toolbar className="rich-toolbar-root" data-placement={anchor.placement} style={{ left: anchor.left, top: anchor.top }}>
+      <div className="rich-toolbar" role="toolbar" aria-label="文字格式工具栏">
+        <div className="rt-size" title="字号">
+          <span className="rt-aa">Aa</span>
+          <select
+            className="rt-size-select"
+            value={String(roundedSize)}
+            aria-label="字号"
+            onChange={(e) => {
+              const value = Number(e.target.value)
+              if (Number.isFinite(value)) onApplyPatch({ fontSize: value }, true)
+            }}
+          >
+            {sizes.map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </select>
+        </div>
+        <span className="rt-divider" />
+        <button
+          type="button"
+          className={`rt-btn ${styles.bold ? 'active' : ''}`}
+          aria-label="加粗"
+          aria-pressed={styles.bold}
+          title="加粗 (Ctrl+B)"
+          onMouseDown={preventBlur}
+          onClick={() => onToggleStyle('bold')}
+        >
+          <Bold size={16} />
+        </button>
+        <button
+          type="button"
+          className={`rt-btn ${styles.italic ? 'active' : ''}`}
+          aria-label="斜体"
+          aria-pressed={styles.italic}
+          title="斜体 (Ctrl+I)"
+          onMouseDown={preventBlur}
+          onClick={() => onToggleStyle('italic')}
+        >
+          <Italic size={16} />
+        </button>
+        <button
+          type="button"
+          className={`rt-btn ${styles.strikethrough ? 'active' : ''}`}
+          aria-label="删除线"
+          aria-pressed={styles.strikethrough}
+          title="删除线"
+          onMouseDown={preventBlur}
+          onClick={() => onToggleStyle('strikethrough')}
+        >
+          <Strikethrough size={16} />
+        </button>
+        <button
+          type="button"
+          className={`rt-btn ${styles.underline ? 'active' : ''}`}
+          aria-label="下划线"
+          aria-pressed={styles.underline}
+          title="下划线 (Ctrl+U)"
+          onMouseDown={preventBlur}
+          onClick={() => onToggleStyle('underline')}
+        >
+          <Underline size={16} />
+        </button>
+        <button
+          type="button"
+          className={`rt-btn rt-color-btn ${paletteOpen ? 'active' : ''}`}
+          aria-label="文字颜色"
+          aria-expanded={paletteOpen}
+          title="文字颜色"
+          onMouseDown={preventBlur}
+          onClick={onTogglePalette}
+        >
+          <span className="rt-color-dot" style={{ background: styles.color }} />
+        </button>
+      </div>
+
+      {paletteOpen && (
+        <div className="rich-palette" data-side={paletteSide} role="dialog" aria-label="文字颜色">
+          <div className="rt-swatch-grid">
+            {TEXT_COLOR_PALETTE.map((color) => {
+              const parsed = parseCssColor(color)
+              const active = parsed && current && parsed.hex === current.hex && current.alpha >= 0.999
+              return (
+                <button
+                  key={color}
+                  type="button"
+                  className={`rt-swatch ${active ? 'active' : ''}`}
+                  style={{ background: color }}
+                  title={color}
+                  aria-label={`颜色 ${color}`}
+                  onMouseDown={preventBlur}
+                  onClick={() => chooseSwatch(color)}
+                />
+              )
+            })}
+          </div>
+
+          <div className="rt-color-controls">
+            <label className="rt-hex-field" title="十六进制颜色，如 F5222D">
+              <span>#</span>
+              <input
+                value={hexDraft}
+                maxLength={6}
+                spellCheck={false}
+                aria-label="十六进制颜色"
+                onChange={(e) => {
+                  const next = e.target.value.replace(/[^0-9a-fA-F]/g, '').toUpperCase().slice(0, 6)
+                  setHexDraft(next)
+                  if (/^[0-9A-F]{6}$/.test(next)) applyHex(next, clampAlphaPercent(alphaDraft), false)
+                }}
+                onBlur={() => commitHexInput(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    commitHexInput(true)
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    onRefocus()
+                  }
+                }}
+              />
+            </label>
+            <label className="rt-alpha-field" title="不透明度 0 ~ 100%">
+              <input
+                value={alphaDraft}
+                inputMode="numeric"
+                maxLength={3}
+                aria-label="不透明度百分比"
+                onChange={(e) => {
+                  const next = e.target.value.replace(/[^\d]/g, '').slice(0, 3)
+                  setAlphaDraft(next)
+                  if (next !== '' && /^[0-9A-F]{6}$/.test(hexDraft)) {
+                    applyHex(hexDraft, clampAlphaPercent(next), false)
+                  }
+                }}
+                onBlur={() => commitAlphaInput(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    commitAlphaInput(true)
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    onRefocus()
+                  }
+                }}
+              />
+              <span>%</span>
+            </label>
+            <span className="rt-preview" style={{ background: previewCss }} title="当前颜色预览" />
+            <label className="rt-wheel" title="自定义颜色">
+              <input
+                type="color"
+                value={validHex ? `#${hexDraft}` : '#FFFFFF'}
+                aria-label="自定义颜色"
+                onChange={(e) => {
+                  const hex = e.target.value.replace('#', '').toUpperCase()
+                  if (/^[0-9A-F]{6}$/.test(hex)) {
+                    setHexDraft(hex)
+                    applyHex(hex, clampAlphaPercent(alphaDraft), false)
+                  }
+                }}
+              />
+            </label>
+          </div>
+
+          {swatches.length > 0 && (
+            <div className="rt-style-section">
+              <div className="rt-section-title">
+                <ChevronDown size={12} /> 当前风格
+              </div>
+              <div className="rt-style-swatches">
+                {swatches.map((color, index) => (
+                  <button
+                    key={`${color}-${index}`}
+                    type="button"
+                    className="rt-style-swatch"
+                    style={{ background: color }}
+                    title={`应用 ${color}`}
+                    aria-label={`应用 ${color}`}
+                    onMouseDown={preventBlur}
+                    onClick={() => chooseSwatch(color)}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="rt-palette-foot">
+            <button
+              type="button"
+              className="rt-text-btn"
+              onMouseDown={preventBlur}
+              onClick={() => onApplyPatch({ color: null }, true)}
+            >
+              清除文字颜色
+            </button>
+            <button
+              type="button"
+              className="rt-text-btn"
+              onMouseDown={preventBlur}
+              onClick={() => onClearFormat()}
+            >
+              清除选中格式
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

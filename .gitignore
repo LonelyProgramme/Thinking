@@ -1,0 +1,13 @@
+node_modules
+dist
+.vite
+*.local
+.DS_Store
+
+# TypeScript 构建增量信息与 tsc -b 在根目录生成的编译产物
+*.tsbuildinfo
+/vite.config.js
+/vite.config.d.ts
+
+# 本地启动备注
+启动命令.txt

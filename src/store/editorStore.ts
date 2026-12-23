@@ -1,0 +1,830 @@
+import { create } from 'zustand'
+import {
+  addEdge,
+  applyEdgeChanges,
+  applyNodeChanges,
+  MarkerType,
+  type Connection,
+  type Edge,
+  type EdgeChange,
+  type Node,
+  type NodeChange,
+  type Viewport,
+} from '@xyflow/react'
+import type { AnyDiagramNode, DiagramDoc, MindStructure, MindTheme, NodeShape } from '../types'
+import { uid } from '../lib/id'
+import { mindLayoutPipeline, layoutFlow, type LayoutDirection } from '../lib/layout'
+import { createFlowNode, createMindNode } from '../lib/factory'
+import { MIND_THEMES, paletteForLevel } from '../lib/mindTheme'
+import { nextSiblingLabel } from '../lib/mindNaming'
+import { applyNumberPrefix, stripNumberPrefix, type MindNumberFormat } from '../lib/mindNumbering'
+import { clampMindNodeWidth, clampMindWidth, minMindNodeWidth, resolveMindNodeWidth } from '../lib/mindSizing'
+
+// 主题所在层级（中心主题为 0 级）
+function nodeLevel(node: Node): number {
+  const level = node.data?.level
+  return typeof level === 'number' ? level : 0
+}
+
+/** 某一层级当前生效的手动宽度（同层级主题共用；从未设置过时为 undefined） */
+function levelManualWidth(nodes: Node[], level: number): number | undefined {
+  for (const n of nodes) {
+    if (nodeLevel(n) !== level) continue
+    const w = n.data?.width
+    if (typeof w === 'number' && Number.isFinite(w)) return w
+  }
+  return undefined
+}
+
+interface Snapshot {
+  nodes: Node[]
+  edges: Edge[]
+}
+
+type NodePatch = Record<string, unknown>
+
+export type AlignType =
+  | 'left'
+  | 'hcenter'
+  | 'right'
+  | 'top'
+  | 'vcenter'
+  | 'bottom'
+  | 'distributeH'
+  | 'distributeV'
+
+/** 内部剪贴板（不走系统剪贴板，避免权限问题） */
+let clipboard: { nodes: Node[]; edges: Edge[] } | null = null
+
+function mindEdge(theme: MindTheme, source: string, target: string): Edge {
+  const color = MIND_THEMES[theme].edge
+  return {
+    id: uid('e'),
+    source,
+    target,
+    type: 'mindBranch',
+    style: { stroke: color, strokeWidth: 2 },
+  }
+}
+
+function findMindRoot(nodes: Node[], edges: Edge[]): string | undefined {
+  return nodes.find((n) => !edges.some((e) => e.target === n.id))?.id
+}
+
+function collectDescendants(nodes: Node[], edges: Edge[], id: string): string[] {
+  const children = new Map<string, string[]>()
+  edges.forEach((e) => {
+    const list = children.get(e.source) || []
+    list.push(e.target)
+    children.set(e.source, list)
+  })
+  const out: string[] = []
+  const stack = [id]
+  while (stack.length) {
+    const cur = stack.pop()!
+    out.push(cur)
+    ;(children.get(cur) || []).forEach((c) => stack.push(c))
+  }
+  return out
+}
+
+function nodeSize(n: Node): { w: number; h: number } {
+  return {
+    w: n.width ?? n.measured?.width ?? 140,
+    h: n.height ?? n.measured?.height ?? 56,
+  }
+}
+
+interface EditorState {
+  doc: DiagramDoc | null
+  nodes: Node[]
+  edges: Edge[]
+  past: Snapshot[]
+  future: Snapshot[]
+  selectedNodeId: string | null
+  selectedEdgeId: string | null
+  editingNodeId: string | null
+  savedAt: number | null
+  dirty: boolean
+
+  loadDoc: (doc: DiagramDoc) => void
+  onNodesChange: (changes: NodeChange[]) => void
+  onEdgesChange: (changes: EdgeChange[]) => void
+  onConnect: (connection: Connection) => void
+  commit: () => void
+  undo: () => void
+  redo: () => void
+  setSelected: (nodeId: string | null, edgeId?: string | null) => void
+  setEditingNode: (nodeId: string | null) => void
+  addFlowNode: (shape: NodeShape, position: { x: number; y: number }, label?: string) => void
+  addNode: (node: Node) => void
+  updateNode: (id: string, patch: NodePatch) => void
+  updateEdge: (id: string, patch: NodePatch) => void
+  deleteNode: (id: string) => void
+  deleteEdge: (id: string) => void
+  deleteSelected: () => void
+  duplicateNode: (id: string) => void
+  copySelected: () => void
+  cutSelected: () => void
+  paste: () => void
+  selectAll: () => void
+  alignNodes: (type: AlignType) => void
+  autoLayout: (direction?: LayoutDirection) => void
+  setTitle: (title: string) => void
+  markSaved: (at: number) => void
+  getDoc: (viewport?: Viewport) => DiagramDoc | null
+
+  addMindChild: (parentId: string) => void
+  addMindSibling: (nodeId: string) => void
+  /** 给指定主题的直接子主题添加序号；format 传 null 表示清除已有编号 */
+  numberMindChildren: (nodeId: string, format: MindNumberFormat | null) => void
+  /** 实时调整主题宽度（不记撤销快照，拖拽过程中调用）；按层级生效，同层级主题共用宽度；anchor 表示保持哪条边不动 */
+  resizeMindNodeWidth: (nodeId: string, width: number, anchor?: 'left' | 'right') => void
+  /** 设置/清除某层级的主题宽度（自动记撤销快照）：同层级所有主题一起变化；width 传 null 整层恢复自适应 */
+  setMindNodeWidth: (nodeId: string, width: number | null) => void
+  /** 主题宽度变化后重新布局，让列间距与节点居中随之更新 */
+  finishMindResize: () => void
+  toggleMindNode: (id: string) => void
+  setMindTheme: (theme: MindTheme) => void
+  setMindStructure: (structure: MindStructure) => void
+}
+
+export const useEditorStore = create<EditorState>((set, get) => ({
+  doc: null,
+  nodes: [],
+  edges: [],
+  past: [],
+  future: [],
+  selectedNodeId: null,
+  selectedEdgeId: null,
+  editingNodeId: null,
+  savedAt: null,
+  dirty: false,
+
+  loadDoc: (doc) => {
+    let nodes = doc.nodes as Node[]
+    let edges = doc.edges
+    if (doc.type === 'mind') {
+      const result = mindLayoutPipeline(nodes, edges, doc.mindStructure ?? 'both')
+      nodes = result.nodes
+      edges = result.edges
+    }
+    set({
+      doc,
+      nodes,
+      edges,
+      past: [],
+      future: [],
+      selectedNodeId: null,
+      selectedEdgeId: null,
+      editingNodeId: null,
+      savedAt: doc.updatedAt,
+      dirty: false,
+    })
+  },
+
+  onNodesChange: (changes) => {
+    if (changes.some((c) => c.type === 'remove')) get().commit()
+    const prevNodes = get().nodes
+    const nodes = applyNodeChanges(changes, prevNodes) as Node[]
+    const patch: Partial<EditorState> = { nodes, dirty: true }
+    // 思维导图节点实际尺寸变化（长文本换行、字号/宽度变化）后按真实高度重排，
+    // 防止高大主题与相邻主题间距错位或整张图被一起撑开
+    const doc = get().doc
+    if (
+      doc?.type === 'mind' &&
+      changes.some((c) => {
+        if (c.type !== 'dimensions' || !c.dimensions) return false
+        const prev = prevNodes.find((n) => n.id === c.id)
+        if (!prev) return false
+        return (
+          prev.measured?.width !== c.dimensions.width || prev.measured?.height !== c.dimensions.height
+        )
+      })
+    ) {
+      const result = mindLayoutPipeline(nodes, get().edges, doc.mindStructure ?? 'both')
+      patch.nodes = result.nodes
+      patch.edges = result.edges
+    }
+    const selectOn = changes.find((c) => c.type === 'select' && c.selected) as { id: string } | undefined
+    const selectOff = changes.find((c) => c.type === 'select' && !c.selected) as { id: string } | undefined
+    if (selectOn) {
+      patch.selectedNodeId = selectOn.id
+      patch.selectedEdgeId = null
+    } else if (selectOff && selectOff.id === get().selectedNodeId) {
+      patch.selectedNodeId = null
+    }
+    if (get().editingNodeId && !nodes.some((n) => n.id === get().editingNodeId)) {
+      patch.editingNodeId = null
+    }
+    set(patch)
+  },
+
+  onEdgesChange: (changes) => {
+    if (changes.some((c) => c.type === 'remove')) get().commit()
+    const edges = applyEdgeChanges(changes, get().edges)
+    const patch: Partial<EditorState> = { edges, dirty: true }
+    const selectOn = changes.find((c) => c.type === 'select' && c.selected) as { id: string } | undefined
+    if (selectOn) {
+      patch.selectedEdgeId = selectOn.id
+      patch.selectedNodeId = null
+    }
+    set(patch)
+  },
+
+  onConnect: (connection) => {
+    if (!connection.source || !connection.target || connection.source === connection.target) return
+    get().commit()
+    const { doc, nodes, edges } = get()
+    if (doc?.type === 'mind') {
+      const theme = doc.theme || 'classic'
+      const nextEdges = [...edges, mindEdge(theme, connection.source, connection.target)]
+      const result = mindLayoutPipeline(nodes, nextEdges, doc.mindStructure ?? 'both')
+      set({ nodes: result.nodes, edges: result.edges, dirty: true })
+      return
+    }
+    const color = '#64748b'
+    const edge: Edge = {
+      ...connection,
+      id: uid('e'),
+      type: 'smoothstep',
+      style: { stroke: color, strokeWidth: 2 },
+      markerEnd: { type: MarkerType.ArrowClosed, color, width: 18, height: 18 },
+    }
+    set({ edges: addEdge(edge, edges), dirty: true })
+  },
+
+  commit: () => {
+    const { nodes, edges, past } = get()
+    set({
+      past: [...past, { nodes: structuredClone(nodes), edges: structuredClone(edges) }].slice(-60),
+      future: [],
+      dirty: true,
+    })
+  },
+
+  undo: () => {
+    const { past, future, nodes, edges } = get()
+    if (!past.length) return
+    const previous = past[past.length - 1]
+    set({
+      nodes: previous.nodes,
+      edges: previous.edges,
+      past: past.slice(0, -1),
+      future: [...future, { nodes: structuredClone(nodes), edges: structuredClone(edges) }].slice(-60),
+      dirty: true,
+      selectedNodeId: null,
+      selectedEdgeId: null,
+      editingNodeId: null,
+    })
+  },
+
+  redo: () => {
+    const { past, future, nodes, edges } = get()
+    if (!future.length) return
+    const next = future[future.length - 1]
+    set({
+      nodes: next.nodes,
+      edges: next.edges,
+      future: future.slice(0, -1),
+      past: [...past, { nodes: structuredClone(nodes), edges: structuredClone(edges) }].slice(-60),
+      dirty: true,
+      selectedNodeId: null,
+      selectedEdgeId: null,
+      editingNodeId: null,
+    })
+  },
+
+  setSelected: (nodeId, edgeId = null) => set({ selectedNodeId: nodeId, selectedEdgeId: edgeId }),
+
+  setEditingNode: (nodeId) => set({ editingNodeId: nodeId }),
+
+  addFlowNode: (shape, position, label) => {
+    get().commit()
+    const node = createFlowNode(shape, position, label)
+    set({
+      nodes: [...get().nodes, node],
+      selectedNodeId: node.id,
+      selectedEdgeId: null,
+      editingNodeId: node.id,
+      dirty: true,
+    })
+  },
+
+  addNode: (node) => {
+    get().commit()
+    set({ nodes: [...get().nodes, node], selectedNodeId: node.id, selectedEdgeId: null, dirty: true })
+  },
+
+  updateNode: (id, patch) => {
+    get().commit()
+    const isMind = get().doc?.type === 'mind'
+    set({
+      nodes: get().nodes.map((n) => {
+        if (n.id !== id) return n
+        const nextData = { ...n.data, ...patch }
+        // 外部整体改写文字（未同时传入 rich）时，旧的局部富文本片段已对不上，直接清掉
+        if (patch.label !== undefined && patch.rich === undefined) {
+          delete nextData.rich
+        }
+        // 思维导图：文字或字号变化后内容变宽时，手动宽度自动抬到新的内容宽度，不会窄于内容
+        if (
+          isMind &&
+          typeof nextData.width === 'number' &&
+          (patch.label !== undefined || patch.fontSize !== undefined)
+        ) {
+          nextData.width = clampMindNodeWidth({ data: nextData }, nextData.width)
+        }
+        return { ...n, data: nextData }
+      }),
+      dirty: true,
+    })
+  },
+
+  updateEdge: (id, patch) => {
+    get().commit()
+    set({
+      edges: get().edges.map((e) => (e.id === id ? { ...e, ...patch } : e)),
+      dirty: true,
+    })
+  },
+
+  resizeMindNodeWidth: (id, width, anchor = 'left') => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === id)
+    if (!node) return
+    const level = nodeLevel(node)
+    const nextWidth = clampMindNodeWidth(node, width)
+    const currentWidth = resolveMindNodeWidth(node)
+    // 宽度按层级生效：同层级的其他主题跟随同样的宽度；anchor 表示保持左边缘或右边缘不动
+    set({
+      nodes: nodes.map((n) => {
+        const isTarget = n.id === id
+        if (!isTarget && nodeLevel(n) !== level) return n
+        const prevWidth = isTarget ? currentWidth : resolveMindNodeWidth(n)
+        const target = isTarget ? nextWidth : clampMindNodeWidth(n, nextWidth)
+        const x = anchor === 'right' ? n.position.x + prevWidth - target : n.position.x
+        return { ...n, position: { ...n.position, x }, data: { ...n.data, width: target } }
+      }),
+      dirty: true,
+    })
+  },
+
+  setMindNodeWidth: (id, width) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === id)
+    if (!node) return
+    const level = nodeLevel(node)
+    const inLevel = (n: Node) => nodeLevel(n) === level
+
+    if (width == null) {
+      if (!nodes.some((n) => inLevel(n) && n.data.width != null)) return
+      get().commit()
+      set({
+        nodes: nodes.map((n) => {
+          if (!inLevel(n) || n.data.width == null) return n
+          const nextData = { ...n.data }
+          delete nextData.width
+          return { ...n, data: nextData }
+        }),
+        dirty: true,
+      })
+      // 自动宽度要等浏览器按文字重新测量后再重排，否则会用旧的手动宽度定位
+      const reflow = () => {
+        const s = get()
+        if (s.doc?.type !== 'mind') return
+        const result = mindLayoutPipeline(s.nodes, s.edges, s.doc.mindStructure ?? 'both')
+        set({ nodes: result.nodes, edges: result.edges })
+      }
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => window.requestAnimationFrame(reflow))
+      } else {
+        reflow()
+      }
+      return
+    }
+
+    // 手动宽度按层级统一：下限取本层所有主题中最大的内容宽度，保证整层等宽且不窄于任何主题的内容
+    const levelMin = nodes
+      .filter(inLevel)
+      .reduce(
+        (max, n) => Math.max(max, minMindNodeWidth({ data: { ...(n.data as Record<string, unknown>), level } })),
+        0,
+      )
+    const next = clampMindWidth(width, levelMin)
+    const levelNodes = nodes.filter(inLevel)
+    if (levelNodes.every((n) => n.data.width === next)) return
+    get().commit()
+    set({
+      nodes: nodes.map((n) => (inLevel(n) ? { ...n, data: { ...n.data, width: next } } : n)),
+      dirty: true,
+    })
+    get().finishMindResize()
+  },
+
+  finishMindResize: () => {
+    const { doc, nodes, edges } = get()
+    if (doc?.type !== 'mind') return
+    const result = mindLayoutPipeline(nodes, edges, doc.mindStructure ?? 'both')
+    set({ nodes: result.nodes, edges: result.edges, dirty: true })
+  },
+
+  deleteNode: (id) => {
+    const { doc, nodes, edges } = get()
+    if (doc?.type === 'mind') {
+      const rootId = findMindRoot(nodes, edges)
+      if (id === rootId) return
+      const remove = new Set(collectDescendants(nodes, edges, id))
+      get().commit()
+      const nextNodes = nodes.filter((n) => !remove.has(n.id))
+      const nextEdges = edges.filter((e) => !remove.has(e.source) && !remove.has(e.target))
+      const result = mindLayoutPipeline(nextNodes, nextEdges, doc.mindStructure ?? 'both')
+      set({ nodes: result.nodes, edges: result.edges, selectedNodeId: null, dirty: true })
+      return
+    }
+    get().commit()
+    set({
+      nodes: nodes.filter((n) => n.id !== id),
+      edges: edges.filter((e) => e.source !== id && e.target !== id),
+      selectedNodeId: null,
+      dirty: true,
+    })
+  },
+
+  deleteEdge: (id) => {
+    get().commit()
+    set({
+      edges: get().edges.filter((e) => e.id !== id),
+      selectedEdgeId: null,
+      dirty: true,
+    })
+  },
+
+  deleteSelected: () => {
+    const state = get()
+    const { doc, nodes, edges, selectedNodeId, selectedEdgeId } = state
+    if (!nodes.length && !edges.length) return
+
+    const nodeIds = new Set(nodes.filter((n) => n.selected || n.id === selectedNodeId).map((n) => n.id))
+    const edgeIds = new Set(edges.filter((e) => e.selected || e.id === selectedEdgeId).map((e) => e.id))
+    if (!nodeIds.size && !edgeIds.size) return
+
+    state.commit()
+
+    if (doc?.type === 'mind') {
+      const rootId = findMindRoot(nodes, edges)
+      nodeIds.delete(rootId || '')
+      nodeIds.forEach((id) => collectDescendants(nodes, edges, id).forEach((d) => nodeIds.add(d)))
+      const nextNodes = nodes.filter((n) => !nodeIds.has(n.id))
+      const nextEdges = edges.filter(
+        (e) => !nodeIds.has(e.source) && !nodeIds.has(e.target) && !edgeIds.has(e.id),
+      )
+      const result = mindLayoutPipeline(nextNodes, nextEdges, doc.mindStructure ?? 'both')
+      set({
+        nodes: result.nodes,
+        edges: result.edges,
+        selectedNodeId: null,
+        selectedEdgeId: null,
+        editingNodeId: null,
+        dirty: true,
+      })
+      return
+    }
+
+    set({
+      nodes: nodes.filter((n) => !nodeIds.has(n.id)),
+      edges: edges.filter(
+        (e) => !edgeIds.has(e.id) && !nodeIds.has(e.source) && !nodeIds.has(e.target),
+      ),
+      selectedNodeId: null,
+      selectedEdgeId: null,
+      editingNodeId: null,
+      dirty: true,
+    })
+  },
+
+  duplicateNode: (id) => {
+    const source = get().nodes.find((n) => n.id === id)
+    if (!source) return
+    get().commit()
+    const copy: Node = {
+      ...structuredClone(source),
+      id: uid(source.type === 'mindNode' ? 'mn' : 'fn'),
+      position: { x: source.position.x + 36, y: source.position.y + 36 },
+      selected: false,
+    }
+    set({ nodes: [...get().nodes, copy], selectedNodeId: copy.id, dirty: true })
+  },
+
+  copySelected: () => {
+    const { nodes, edges, selectedNodeId } = get()
+    const selected = nodes.filter((n) => n.selected || n.id === selectedNodeId)
+    if (!selected.length) return
+    const ids = new Set(selected.map((n) => n.id))
+    clipboard = {
+      nodes: structuredClone(selected),
+      edges: structuredClone(edges.filter((e) => ids.has(e.source) && ids.has(e.target))),
+    }
+  },
+
+  cutSelected: () => {
+    get().copySelected()
+    get().deleteSelected()
+  },
+
+  paste: () => {
+    if (!clipboard || !clipboard.nodes.length) return
+    const { doc, nodes, edges } = get()
+    get().commit()
+
+    const idMap = new Map<string, string>()
+    const newNodes: Node[] = clipboard.nodes.map((n) => {
+      const id = uid(n.type === 'mindNode' ? 'mn' : 'fn')
+      idMap.set(n.id, id)
+      return {
+        ...structuredClone(n),
+        id,
+        position: { x: n.position.x + 36, y: n.position.y + 36 },
+        selected: true,
+      }
+    })
+    const newEdges: Edge[] = clipboard.edges.map((e) => ({
+      ...structuredClone(e),
+      id: uid('e'),
+      source: idMap.get(e.source)!,
+      target: idMap.get(e.target)!,
+      selected: false,
+    }))
+
+    // 下次粘贴继续错开
+    clipboard = {
+      nodes: clipboard.nodes.map((n) => ({ ...n, position: { x: n.position.x + 36, y: n.position.y + 36 } })),
+      edges: clipboard.edges,
+    }
+
+    const clearedNodes = nodes.map((n) => (n.selected ? { ...n, selected: false } : n))
+    const clearedEdges = edges.map((e) => (e.selected ? { ...e, selected: false } : e))
+
+    if (doc?.type === 'mind') {
+      const mergedNodes = [...clearedNodes, ...newNodes]
+      const mergedEdges = [...clearedEdges, ...newEdges]
+      const result = mindLayoutPipeline(mergedNodes, mergedEdges, doc.mindStructure ?? 'both')
+      set({
+        nodes: result.nodes,
+        edges: result.edges,
+        selectedNodeId: newNodes[0]?.id ?? null,
+        selectedEdgeId: null,
+        dirty: true,
+      })
+      return
+    }
+
+    set({
+      nodes: [...clearedNodes, ...newNodes],
+      edges: [...clearedEdges, ...newEdges],
+      selectedNodeId: newNodes[0]?.id ?? null,
+      selectedEdgeId: null,
+      dirty: true,
+    })
+  },
+
+  selectAll: () => {
+    set({
+      nodes: get().nodes.map((n) => ({ ...n, selected: true })),
+      edges: get().edges.map((e) => ({ ...e, selected: false })),
+      selectedNodeId: null,
+      selectedEdgeId: null,
+    })
+  },
+
+  alignNodes: (type) => {
+    const { nodes, selectedNodeId } = get()
+    const selected = nodes.filter((n) => n.selected || n.id === selectedNodeId)
+    if (selected.length < 2) return
+
+    const nextPos = new Map<string, { x: number; y: number }>()
+
+    if (type === 'left' || type === 'hcenter' || type === 'right') {
+      const left = Math.min(...selected.map((n) => n.position.x))
+      const right = Math.max(...selected.map((n) => n.position.x + nodeSize(n).w))
+      const center = selected.reduce((sum, n) => sum + n.position.x + nodeSize(n).w / 2, 0) / selected.length
+      selected.forEach((n) => {
+        const { w } = nodeSize(n)
+        const x = type === 'left' ? left : type === 'right' ? right - w : center - w / 2
+        nextPos.set(n.id, { x, y: n.position.y })
+      })
+    } else if (type === 'top' || type === 'vcenter' || type === 'bottom') {
+      const top = Math.min(...selected.map((n) => n.position.y))
+      const bottom = Math.max(...selected.map((n) => n.position.y + nodeSize(n).h))
+      const middle = selected.reduce((sum, n) => sum + n.position.y + nodeSize(n).h / 2, 0) / selected.length
+      selected.forEach((n) => {
+        const { h } = nodeSize(n)
+        const y = type === 'top' ? top : type === 'bottom' ? bottom - h : middle - h / 2
+        nextPos.set(n.id, { x: n.position.x, y })
+      })
+    } else if (type === 'distributeH') {
+      const sorted = [...selected].sort((a, b) => a.position.x - b.position.x)
+      const first = sorted[0]
+      const last = sorted[sorted.length - 1]
+      const start = first.position.x
+      const end = last.position.x + nodeSize(last).w
+      const totalWidth = sorted.reduce((sum, n) => sum + nodeSize(n).w, 0)
+      const gap = (end - start - totalWidth) / (sorted.length - 1)
+      let cursor = start
+      sorted.forEach((n) => {
+        nextPos.set(n.id, { x: cursor, y: n.position.y })
+        cursor += nodeSize(n).w + gap
+      })
+    } else if (type === 'distributeV') {
+      const sorted = [...selected].sort((a, b) => a.position.y - b.position.y)
+      const first = sorted[0]
+      const last = sorted[sorted.length - 1]
+      const start = first.position.y
+      const end = last.position.y + nodeSize(last).h
+      const totalHeight = sorted.reduce((sum, n) => sum + nodeSize(n).h, 0)
+      const gap = (end - start - totalHeight) / (sorted.length - 1)
+      let cursor = start
+      sorted.forEach((n) => {
+        nextPos.set(n.id, { x: n.position.x, y: cursor })
+        cursor += nodeSize(n).h + gap
+      })
+    }
+
+    get().commit()
+    set({
+      nodes: nodes.map((n) => (nextPos.has(n.id) ? { ...n, position: nextPos.get(n.id)! } : n)),
+      dirty: true,
+    })
+  },
+
+  autoLayout: (direction = 'TB') => {
+    const { doc, nodes, edges } = get()
+    if (!nodes.length) return
+    get().commit()
+    if (doc?.type === 'mind') {
+      const result = mindLayoutPipeline(nodes, edges, doc.mindStructure ?? 'both')
+      set({ nodes: result.nodes, edges: result.edges, dirty: true })
+    } else {
+      set({ nodes: layoutFlow(nodes, edges, direction), dirty: true })
+    }
+  },
+
+  setTitle: (title) => {
+    const { doc } = get()
+    if (!doc) return
+    set({ doc: { ...doc, title }, dirty: true })
+  },
+
+  markSaved: (at) => {
+    const { doc } = get()
+    set({
+      savedAt: at,
+      dirty: false,
+      doc: doc ? { ...doc, updatedAt: at } : null,
+    })
+  },
+
+  getDoc: (viewport) => {
+    const { doc, nodes, edges } = get()
+    if (!doc) return null
+    return {
+      ...doc,
+      nodes: nodes as AnyDiagramNode[],
+      edges,
+      viewport: viewport || doc.viewport,
+      updatedAt: Date.now(),
+    }
+  },
+
+  addMindChild: (parentId) => {
+    const { nodes, edges, doc } = get()
+    const parent = nodes.find((n) => n.id === parentId)
+    if (!parent || doc?.type !== 'mind') return
+    get().commit()
+    const theme = doc.theme || 'classic'
+    const level = ((parent.data.level as number) ?? 0) + 1
+    // 新主题继承该层级当前的手动宽度，保持同层级等宽
+    const child = createMindNode('子主题', level, theme, levelManualWidth(nodes, level))
+    const expanded = nodes.map((n) =>
+      n.id === parentId ? { ...n, data: { ...n.data, collapsed: false } } : n,
+    )
+    const newNodes = [...expanded, child]
+    const newEdges = [...edges, mindEdge(theme, parentId, child.id)]
+    const result = mindLayoutPipeline(newNodes, newEdges, doc.mindStructure ?? 'both')
+    set({
+      nodes: result.nodes,
+      edges: result.edges,
+      selectedNodeId: child.id,
+      selectedEdgeId: null,
+      editingNodeId: child.id,
+      dirty: true,
+    })
+  },
+
+  addMindSibling: (nodeId) => {
+    const { nodes, edges, doc } = get()
+    if (doc?.type !== 'mind') return
+    const current = nodes.find((n) => n.id === nodeId)
+    if (!current) return
+    // 找到当前节点指向父节点的连线；中心主题没有同级主题
+    const parentEdgeIndex = edges.findIndex((e) => e.target === nodeId)
+    if (parentEdgeIndex < 0) return
+    const parentId = edges[parentEdgeIndex].source
+
+    get().commit()
+
+    const theme = doc.theme || 'classic'
+    const level = (current.data.level as number) ?? 1
+    const siblingLabels = edges
+      .filter((e) => e.source === parentId)
+      .map((e) => String(nodes.find((n) => n.id === e.target)?.data.label ?? ''))
+    const label = nextSiblingLabel(String(current.data.label ?? ''), siblingLabels)
+    // 新同级主题继承该层级当前的手动宽度
+    const sibling = createMindNode(label, level, theme, levelManualWidth(nodes, level))
+
+    // 插到当前节点对应连线之后，保证布局顺序紧跟在选中主题下方
+    const newEdges = [...edges]
+    newEdges.splice(parentEdgeIndex + 1, 0, mindEdge(theme, parentId, sibling.id))
+    const result = mindLayoutPipeline([...nodes, sibling], newEdges, doc.mindStructure ?? 'both')
+    set({
+      nodes: result.nodes,
+      edges: result.edges,
+      selectedNodeId: sibling.id,
+      selectedEdgeId: null,
+      editingNodeId: sibling.id,
+      dirty: true,
+    })
+  },
+
+  numberMindChildren: (nodeId, format) => {
+    const { nodes, edges, doc } = get()
+    if (doc?.type !== 'mind') return
+    // 仅处理直接子主题，顺序以连线顺序为准（与思维导图布局顺序一致）
+    const childIds = edges.filter((e) => e.source === nodeId).map((e) => e.target)
+    if (!childIds.length) return
+
+    get().commit()
+
+    const nextNodes = nodes.map((n) => {
+      const index = childIds.indexOf(n.id)
+      if (index < 0) return n
+      const raw = String(n.data.label ?? '')
+      const label = format ? applyNumberPrefix(raw, format, index) : stripNumberPrefix(raw) || raw
+      const data: Record<string, unknown> = { ...n.data, label }
+      // 编号会改写整段文字，旧的局部富文本片段不再匹配
+      delete data.rich
+      return { ...n, data }
+    })
+
+    // 标题变长后需要重新布局，保证节点间距不重叠
+    const result = mindLayoutPipeline(nextNodes, edges, doc.mindStructure ?? 'both')
+    set({ nodes: result.nodes, edges: result.edges, dirty: true })
+  },
+
+  toggleMindNode: (id) => {
+    const { nodes, edges, doc } = get()
+    const target = nodes.find((n) => n.id === id)
+    if (!target) return
+    get().commit()
+    const updated = nodes.map((n) =>
+      n.id === id ? { ...n, data: { ...n.data, collapsed: !n.data.collapsed } } : n,
+    )
+    const result = mindLayoutPipeline(updated, edges, doc?.mindStructure ?? 'both')
+    set({ nodes: result.nodes, edges: result.edges, dirty: true })
+  },
+
+  setMindTheme: (theme) => {
+    const { nodes, edges, doc } = get()
+    get().commit()
+    const color = MIND_THEMES[theme].edge
+    const newNodes = nodes.map((n) => {
+      const level = (n.data.level as number) ?? 0
+      const [fill, textColor] = paletteForLevel(theme, level)
+      return { ...n, data: { ...n.data, fill, color: textColor, stroke: level === 0 ? fill : color } }
+    })
+    const newEdges = edges.map((e) => ({
+      ...e,
+      type: 'mindBranch',
+      style: { stroke: color, strokeWidth: 2 },
+    }))
+    set({
+      nodes: newNodes,
+      edges: newEdges,
+      doc: doc ? { ...doc, theme } : null,
+      dirty: true,
+    })
+  },
+
+  setMindStructure: (structure) => {
+    const { nodes, edges, doc } = get()
+    if (!doc || doc.type !== 'mind') return
+    get().commit()
+    const result = mindLayoutPipeline(nodes, edges, structure)
+    set({
+      nodes: result.nodes,
+      edges: result.edges,
+      doc: { ...doc, mindStructure: structure },
+      dirty: true,
+    })
+  },
+}))
