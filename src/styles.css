@@ -1427,6 +1427,28 @@ button {
   color: #93c5fd;
 }
 
+.rt-num-btn {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0;
+  font-family: Georgia, 'Times New Roman', serif;
+}
+
+.rt-num-btn[data-format='bullet'] {
+  font-size: 20px;
+  padding-bottom: 5px;
+  font-family: inherit;
+}
+
+.rt-num-clear {
+  width: auto;
+  padding: 0 7px;
+  margin-left: 2px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .rt-color-btn {
   margin-left: 2px;
 }

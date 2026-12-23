@@ -34,6 +34,8 @@ import {
   restoreSelectionByOffsets,
   selectAllIn,
 } from '../lib/richTextDom'
+import { applyParagraphNumbering, detectParagraphNumbering } from '../lib/richTextNumbering'
+import type { MindNumberFormat } from '../lib/mindNumbering'
 import { SelectionToolbar, type SelectionStyles, type ToolbarAnchor } from './SelectionToolbar'
 
 interface Props {
@@ -53,7 +55,8 @@ interface TextRange {
   end: number
 }
 
-const TOOLBAR_H_EDGE_MARGIN = 140
+// 工具栏宽度约 400px（含段落编号按钮），居中定位时两侧需预留足够边距
+const TOOLBAR_H_EDGE_MARGIN = 224
 
 function readBaseStyle(el: HTMLElement): BaseStyle {
   const cs = window.getComputedStyle(el)
@@ -120,6 +123,7 @@ export function InlineEditor({ id, initial, rich }: Props) {
   const [visible, setVisible] = useState(false)
   const [anchor, setAnchor] = useState<ToolbarAnchor | null>(null)
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [numbering, setNumbering] = useState<MindNumberFormat | null>(null)
   const [styles, setStyles] = useState<SelectionStyles>({
     bold: false,
     italic: false,
@@ -150,6 +154,7 @@ export function InlineEditor({ id, initial, rich }: Props) {
     setVisible(false)
     setPaletteOpen(false)
     paletteOpenRef.current = false
+    setNumbering(null)
   }, [])
 
   /** 根据编辑区当前原生选区刷新工具栏状态与位置；选区折叠时隐藏工具栏 */
@@ -168,6 +173,7 @@ export function InlineEditor({ id, initial, rich }: Props) {
     const range = { start: sel.start, end: sel.end }
     activeRangeRef.current = range
     setStyles(stylesAt(runs, range.start, base))
+    setNumbering(detectParagraphNumbering(runs, range.start, range.end))
     const rect = measureRangeRect(el, range.start, range.end)
     if (!rect || (rect.width === 0 && rect.height === 0)) {
       setVisible(false)
@@ -181,6 +187,7 @@ export function InlineEditor({ id, initial, rich }: Props) {
   const updateToolbarFromRuns = useCallback((runs: TextRun[], range: TextRange, el: HTMLElement) => {
     const base = baseRef.current ?? readBaseStyle(el)
     setStyles(stylesAt(runs, range.start, base))
+    setNumbering(detectParagraphNumbering(runs, range.start, range.end))
     const rect = measureRangeRect(el, range.start, range.end)
     if (rect && (rect.width > 0 || rect.height > 0)) {
       setAnchor(anchorFromRect(rect))
@@ -231,6 +238,24 @@ export function InlineEditor({ id, initial, rich }: Props) {
     restoreSelectionByOffsets(el, range.start, range.end, true)
     updateToolbarFromRuns(next, range, el)
   }, [updateToolbarFromRuns])
+
+  /** 按段落添加/清除编号：作用于选区覆盖到的段落，编号沿用段落首字的局部样式 */
+  const applyNumbering = useCallback(
+    (format: MindNumberFormat | null) => {
+      const el = rootRef.current
+      const range = activeRangeRef.current
+      if (!el || !range) return
+      const runs = readRunsFromDom(el)
+      const result = applyParagraphNumbering(runs, range.start, range.end, format)
+      setNumbering(result.active)
+      if (!result.changed) return
+      el.innerHTML = runsToHtml(result.runs)
+      activeRangeRef.current = result.range
+      restoreSelectionByOffsets(el, result.range.start, result.range.end, true)
+      updateToolbarFromRuns(result.runs, result.range, el)
+    },
+    [updateToolbarFromRuns],
+  )
 
   const refocus = useCallback(() => {
     const el = rootRef.current
@@ -452,9 +477,11 @@ export function InlineEditor({ id, initial, rich }: Props) {
             styles={styles}
             swatches={swatches}
             paletteOpen={paletteOpen}
+            numbering={numbering}
             onTogglePalette={togglePalette}
             onToggleStyle={toggleStyle}
             onApplyPatch={applyPatch}
+            onApplyNumbering={applyNumbering}
             onClearFormat={clearFormat}
             onRefocus={refocus}
           />,

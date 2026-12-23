@@ -7,6 +7,7 @@ import {
   type RunStyleKey,
   type RunStylePatch,
 } from '../lib/richText'
+import type { MindNumberFormat } from '../lib/mindNumbering'
 
 export interface ToolbarAnchor {
   /** 工具栏水平中心（已夹在视口内） */
@@ -30,14 +31,23 @@ interface Props {
   styles: SelectionStyles
   swatches: string[]
   paletteOpen: boolean
+  /** 选中段落当前的编号格式（一致时高亮对应按钮） */
+  numbering: MindNumberFormat | null
   onTogglePalette: () => void
   onToggleStyle: (key: RunStyleKey) => void
   onApplyPatch: (patch: RunStylePatch, restoreFocus: boolean) => void
+  /** 给选中文字所在段落添加编号；传 null 清除编号前缀 */
+  onApplyNumbering: (format: MindNumberFormat | null) => void
   onClearFormat: () => void
   onRefocus: () => void
 }
 
 const SIZE_OPTIONS = [10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48]
+const NUMBER_OPTIONS: { format: MindNumberFormat; label: string; title: string; aria: string }[] = [
+  { format: 'arabic', label: '1.', title: '按段落编号：1. 2. 3.', aria: '数字编号 1.' },
+  { format: 'roman', label: 'I.', title: '按段落编号：I. II. III.（罗马数字，最大 3999）', aria: '罗马数字编号 I.' },
+  { format: 'bullet', label: '·', title: '按段落编号：· 项目符号', aria: '圆点编号 ·' },
+]
 const TOOLBAR_HEIGHT = 44
 const PALETTE_HEIGHT = 336
 
@@ -57,9 +67,11 @@ export function SelectionToolbar({
   styles,
   swatches,
   paletteOpen,
+  numbering,
   onTogglePalette,
   onToggleStyle,
   onApplyPatch,
+  onApplyNumbering,
   onClearFormat,
   onRefocus,
 }: Props) {
@@ -207,6 +219,32 @@ export function SelectionToolbar({
           onClick={onTogglePalette}
         >
           <span className="rt-color-dot" style={{ background: styles.color }} />
+        </button>
+        <span className="rt-divider" />
+        {NUMBER_OPTIONS.map((item) => (
+          <button
+            key={item.format}
+            type="button"
+            className={`rt-btn rt-num-btn ${numbering === item.format ? 'active' : ''}`}
+            data-format={item.format}
+            aria-label={item.aria}
+            aria-pressed={numbering === item.format}
+            title={item.title}
+            onMouseDown={preventBlur}
+            onClick={() => onApplyNumbering(item.format)}
+          >
+            {item.label}
+          </button>
+        ))}
+        <button
+          type="button"
+          className="rt-btn rt-num-clear"
+          aria-label="清除编号"
+          title="清除编号：去掉所选段落开头的编号前缀"
+          onMouseDown={preventBlur}
+          onClick={() => onApplyNumbering(null)}
+        >
+          清除编号
         </button>
       </div>
 

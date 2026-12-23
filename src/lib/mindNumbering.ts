@@ -55,7 +55,26 @@ export function toRoman(value: number): string {
  * - "· " / "• "（圆点 + 空格）
  * 点后必须带空格，避免误伤 "1.5 倍"、"3D 建模" 这类正文。
  */
-const NUMBER_PREFIX_RE = /^(?:\d+\.\s+|[IVXLCDM]+\.\s+|[·•]\s+)/
+export const NUMBER_PREFIX_RE = /^(?:\d+\.\s+|[IVXLCDM]+\.\s+|[·•]\s+)/
+
+export interface NumberPrefixMatch {
+  format: MindNumberFormat
+  /** 前缀总长度（含编号后的空白） */
+  length: number
+  /** 去掉前缀后的正文 */
+  rest: string
+}
+
+/** 识别标题/段落开头的编号前缀；没有前缀返回 null */
+export function matchNumberPrefix(text: string): NumberPrefixMatch | null {
+  const matched = NUMBER_PREFIX_RE.exec(text)
+  if (!matched) return null
+  const raw = matched[0]
+  const head = raw[0]
+  const format: MindNumberFormat =
+    head === '·' || head === '•' ? 'bullet' : head >= '0' && head <= '9' ? 'arabic' : 'roman'
+  return { format, length: raw.length, rest: text.slice(raw.length) }
+}
 
 /** 去掉标题上已有的编号前缀 */
 export function stripNumberPrefix(label: string): string {
