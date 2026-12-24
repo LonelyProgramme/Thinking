@@ -346,6 +346,7 @@ function EditorInner({ docId, onBack, onOpen }: Props) {
               setEditingNode(null)
             }}
             onNodeDragStart={() => commit()}
+            nodesDraggable={doc?.type !== 'mind'}
             fitView
             fitViewOptions={INITIAL_FIT_OPTIONS}
             deleteKeyCode={null}

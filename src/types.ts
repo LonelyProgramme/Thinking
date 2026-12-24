@@ -55,10 +55,46 @@ export interface TextRun {
   fontSize?: number
 }
 
+export interface MindCodeBlock {
+  id: string
+  type: 'code'
+  text: string
+  /** 语言标签（仅展示用，可留空） */
+  language?: string
+}
+
+export interface MindImageBlock {
+  id: string
+  type: 'image'
+  /** 图片 data URL：随文档一起持久化、导入导出与撤销重做 */
+  src: string
+  name?: string
+  /** 图片自然宽高（压缩后的实际像素） */
+  width?: number
+  height?: number
+  alt?: string
+}
+
+export interface MindTableBlock {
+  id: string
+  type: 'table'
+  /** 单元格纯文本，按行优先排列 */
+  rows: string[][]
+  /** 首行是否作为表头 */
+  header?: boolean
+  /** 各列宽度（px）；null/未设置表示自动 */
+  colWidths?: (number | null)[]
+}
+
+/** 主题内容块：显示在主题文字下方的代码块 / 图片 / 表格 */
+export type MindBlock = MindCodeBlock | MindImageBlock | MindTableBlock
+
 export interface MindNodeData extends Record<string, unknown> {
   label: string
   /** 局部富文本样式（未设置时整段文字使用节点整体样式） */
   rich?: TextRun[]
+  /** 主题内容块（代码块 / 图片 / 表格），按顺序显示在文字下方 */
+  blocks?: MindBlock[]
   fill: string
   stroke: string
   color: string

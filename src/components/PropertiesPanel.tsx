@@ -5,6 +5,8 @@ import type { FlowNodeData, MindNodeData, NodeShape } from '../types'
 import { SHAPE_DEFS } from '../lib/shapes'
 import { MIND_NUMBER_FORMATS } from '../lib/mindNumbering'
 import { MIND_MIN_WIDTH, clampMindWidth, minMindNodeWidth } from '../lib/mindSizing'
+import { getMindBlocks } from '../lib/mindBlocks'
+import { MindBlocksPanel } from './MindBlocksPanel'
 import { useEditorStore } from '../store/editorStore'
 
 const FLOW_SHAPES = SHAPE_DEFS.filter((s) => s.category === 'flow')
@@ -245,6 +247,10 @@ export function PropertiesPanel() {
                 <p className="panel-hint">自适应宽度下主题紧贴文字；设置「主题宽度」或文字换行后对齐效果更明显</p>
               )}
             </div>
+            <MindBlocksPanel
+              nodeId={node.id}
+              blockCount={getMindBlocks(node.data as Record<string, unknown>).length}
+            />
           </>
         )}
 

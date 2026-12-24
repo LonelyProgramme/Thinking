@@ -1,5 +1,6 @@
 import type { DiagramDoc, MindNodeData, AnyDiagramNode } from '../types'
 import { MIND_THEMES, paletteForLevel } from './mindTheme'
+import { getMindBlocks, mindBlockPlainText } from './mindBlocks'
 
 /**
  * XMind 新版（XMind Zen / 2020+）文件生成：
@@ -54,9 +55,21 @@ function buildStyle(
 }
 
 function titleOf(node: AnyDiagramNode, fallback: string): string {
-  const raw = (node.data as { label?: unknown })?.label
+  const data = (node.data ?? {}) as { label?: unknown }
+  const raw = data.label
   const text = typeof raw === 'string' ? raw.trim() : ''
-  return text || fallback
+  if (text) return text
+  // XMind 不支持内容块：主题没有文字时退化为内容块的纯文本摘要（代码 / 表格 / 图片名）
+  const blocks = getMindBlocks(data)
+  if (blocks.length) {
+    const summary = blocks
+      .map((block) => mindBlockPlainText(block).trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim()
+    if (summary) return summary.slice(0, 200)
+  }
+  return fallback
 }
 
 /** 收集父子关系（按连线顺序；同一节点只认第一条入边，避免重复挂载） */

@@ -11,7 +11,17 @@ import {
   type NodeChange,
   type Viewport,
 } from '@xyflow/react'
-import type { AnyDiagramNode, DiagramDoc, MindStructure, MindTheme, NodeShape } from '../types'
+import type {
+  AnyDiagramNode,
+  DiagramDoc,
+  MindBlock,
+  MindCodeBlock,
+  MindImageBlock,
+  MindStructure,
+  MindTableBlock,
+  MindTheme,
+  NodeShape,
+} from '../types'
 import { uid } from '../lib/id'
 import { mindLayoutPipeline, layoutFlow, type LayoutDirection } from '../lib/layout'
 import { createFlowNode, createMindNode } from '../lib/factory'
@@ -19,6 +29,13 @@ import { MIND_THEMES, paletteForLevel } from '../lib/mindTheme'
 import { nextSiblingLabel } from '../lib/mindNaming'
 import { applyNumberPrefix, stripNumberPrefix, type MindNumberFormat } from '../lib/mindNumbering'
 import { clampMindNodeWidth, clampMindWidth, minMindNodeWidth, resolveMindNodeWidth } from '../lib/mindSizing'
+import { planMindMove, type MindDropPosition } from '../lib/mindMove'
+import {
+  createDefaultCodeBlock,
+  createDefaultTableBlock,
+  getMindBlocks,
+  normalizeTableRows,
+} from '../lib/mindBlocks'
 
 // 主题所在层级（中心主题为 0 级）
 function nodeLevel(node: Node): number {
@@ -88,6 +105,11 @@ function collectDescendants(nodes: Node[], edges: Edge[], id: string): string[] 
   return out
 }
 
+/** 写入节点内容块（不改手动宽度，保持同层级宽度一致；内容块随容器宽度自适应） */
+function withMindBlocks(node: Node, blocks: MindBlock[]): Node {
+  return { ...node, data: { ...node.data, blocks } }
+}
+
 function nodeSize(n: Node): { w: number; h: number } {
   return {
     w: n.width ?? n.measured?.width ?? 140,
@@ -136,6 +158,21 @@ interface EditorState {
 
   addMindChild: (parentId: string) => void
   addMindSibling: (nodeId: string) => void
+  /** 拖拽重排 / 跨父移动主题：把 nodeId 插到 targetId 前或后（targetId 为中心主题时成为其一级分支） */
+  moveMindNode: (nodeId: string, targetId: string, position: MindDropPosition) => void
+  /** 在指定主题末尾插入代码块（空内容，插入后双击或点击编辑按钮填写代码） */
+  addMindCodeBlock: (nodeId: string) => void
+  /** 在指定主题末尾插入图片块（src 为 data URL） */
+  addMindImageBlock: (
+    nodeId: string,
+    image: { src: string; name?: string; width?: number; height?: number },
+  ) => void
+  /** 在指定主题末尾插入表格块（默认 2 行 2 列、首行表头） */
+  addMindTableBlock: (nodeId: string) => void
+  /** 修改内容块（代码文本/语言、图片替换、表格行列等） */
+  updateMindBlock: (nodeId: string, blockId: string, patch: Record<string, unknown>) => void
+  /** 删除内容块 */
+  removeMindBlock: (nodeId: string, blockId: string) => void
   /** 给指定主题的直接子主题添加序号；format 传 null 表示清除已有编号 */
   numberMindChildren: (nodeId: string, format: MindNumberFormat | null) => void
   /** 实时调整主题宽度（不记撤销快照，拖拽过程中调用）；按层级生效，同层级主题共用宽度；anchor 表示保持哪条边不动 */
@@ -345,6 +382,101 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     get().commit()
     set({
       edges: get().edges.map((e) => (e.id === id ? { ...e, ...patch } : e)),
+      dirty: true,
+    })
+  },
+
+  addMindCodeBlock: (nodeId) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === nodeId)
+    if (!node) return
+    get().commit()
+    const blocks = [...getMindBlocks(node.data), createDefaultCodeBlock(uid('blk'))]
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withMindBlocks(n, blocks) : n)),
+      dirty: true,
+    })
+  },
+
+  addMindImageBlock: (nodeId, image) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === nodeId)
+    if (!node) return
+    const block: MindImageBlock = { id: uid('blk'), type: 'image', src: image.src }
+    if (image.name) block.name = image.name
+    if (typeof image.width === 'number' && Number.isFinite(image.width) && image.width > 0) {
+      block.width = Math.round(image.width)
+    }
+    if (typeof image.height === 'number' && Number.isFinite(image.height) && image.height > 0) {
+      block.height = Math.round(image.height)
+    }
+    get().commit()
+    const blocks = [...getMindBlocks(node.data), block]
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withMindBlocks(n, blocks) : n)),
+      dirty: true,
+    })
+  },
+
+  addMindTableBlock: (nodeId) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === nodeId)
+    if (!node) return
+    get().commit()
+    const blocks = [...getMindBlocks(node.data), createDefaultTableBlock(uid('blk'))]
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withMindBlocks(n, blocks) : n)),
+      dirty: true,
+    })
+  },
+
+  updateMindBlock: (nodeId, blockId, patch) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === nodeId)
+    if (!node) return
+    const blocks = getMindBlocks(node.data)
+    if (!blocks.some((b) => b.id === blockId)) return
+    get().commit()
+    const nextBlocks: MindBlock[] = blocks.map((block) => {
+      if (block.id !== blockId) return block
+      const merged = { ...block, ...patch, id: block.id, type: block.type } as MindBlock
+      if (merged.type === 'code') {
+        const next: MindCodeBlock = { id: merged.id, type: 'code', text: merged.text ?? '' }
+        const language = typeof merged.language === 'string' ? merged.language.trim() : ''
+        if (language) next.language = language
+        return next
+      }
+      if (merged.type === 'table') {
+        const rows = normalizeTableRows(merged.rows)
+        const cols = rows[0].length
+        const next: MindTableBlock = { id: merged.id, type: 'table', rows, header: merged.header === true }
+        if (Array.isArray(merged.colWidths)) next.colWidths = merged.colWidths.slice(0, cols)
+        return next
+      }
+      return merged
+    })
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withMindBlocks(n, nextBlocks) : n)),
+      dirty: true,
+    })
+  },
+
+  removeMindBlock: (nodeId, blockId) => {
+    const { nodes } = get()
+    const node = nodes.find((n) => n.id === nodeId)
+    if (!node) return
+    const blocks = getMindBlocks(node.data)
+    const nextBlocks = blocks.filter((b) => b.id !== blockId)
+    if (nextBlocks.length === blocks.length) return
+    get().commit()
+    set({
+      nodes: nodes.map((n) => {
+        if (n.id !== nodeId) return n
+        const data: Record<string, unknown> = { ...n.data }
+        if (nextBlocks.length) data.blocks = nextBlocks
+        else delete data.blocks
+        return { ...n, data }
+      }),
       dirty: true,
     })
   },
@@ -752,6 +884,72 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       selectedNodeId: sibling.id,
       selectedEdgeId: null,
       editingNodeId: sibling.id,
+      dirty: true,
+    })
+  },
+
+  moveMindNode: (nodeId, targetId, position) => {
+    const { nodes, edges, doc } = get()
+    if (doc?.type !== 'mind') return
+    const plan = planMindMove(nodes, edges, nodeId, targetId, position)
+    if (!plan) return
+    get().commit()
+
+    const theme = doc.theme || 'classic'
+    const movedSet = new Set(plan.movedIds)
+    // 目标层级若设置了整层手动宽度，移入的子树保持同层等宽；否则跟随自适应
+    const manualWidthOfLevel = (level: number): number | undefined => {
+      const sample = nodes.find(
+        (n) =>
+          !movedSet.has(n.id) &&
+          nodeLevel(n) === level &&
+          typeof n.data.width === 'number' &&
+          Number.isFinite(n.data.width as number),
+      )
+      return sample ? (sample.data.width as number) : undefined
+    }
+
+    const nextNodes = nodes.map((n) => {
+      const newLevel = plan.levels[n.id]
+      // 目标父主题若处于折叠状态，移动后自动展开，否则移入的主题会直接消失
+      const expandParent = n.id === plan.parentId && Boolean(n.data.collapsed)
+      if (newLevel == null) {
+        return expandParent ? { ...n, data: { ...n.data, collapsed: false } } : n
+      }
+      const oldLevel = nodeLevel(n)
+      if (newLevel === oldLevel && !expandParent) return n
+      const data: Record<string, unknown> = { ...n.data }
+      if (expandParent) data.collapsed = false
+      if (newLevel !== oldLevel) {
+        data.level = newLevel
+        if (newLevel === 0) {
+          // 正常不会出现（中心主题不可移动），兜底按根节点配色
+          const [fill, color] = paletteForLevel(theme, 0)
+          data.fill = fill
+          data.color = color
+          data.stroke = fill
+          data.fontSize = 22
+        } else {
+          const [fill, color] = paletteForLevel(theme, newLevel)
+          data.fill = fill
+          data.color = color
+          data.stroke = MIND_THEMES[theme].edge
+          data.fontSize = newLevel === 1 ? 16 : 14
+        }
+        const levelWidth = manualWidthOfLevel(newLevel)
+        if (levelWidth != null) data.width = levelWidth
+        else delete data.width
+      }
+      return { ...n, data }
+    })
+
+    const result = mindLayoutPipeline(nextNodes, plan.edges, doc.mindStructure ?? 'both')
+    set({
+      nodes: result.nodes,
+      edges: result.edges,
+      selectedNodeId: nodeId,
+      selectedEdgeId: null,
+      editingNodeId: null,
       dirty: true,
     })
   },

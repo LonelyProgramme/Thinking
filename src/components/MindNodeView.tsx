@@ -1,9 +1,14 @@
-import { useRef, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { Handle, Position, useReactFlow, type NodeProps } from '@xyflow/react'
 import type { MindNodeType } from '../types'
+import type { MindDropPosition } from '../lib/mindMove'
 import { clampMindNodeWidth } from '../lib/mindSizing'
+import { getMindBlocks } from '../lib/mindBlocks'
+import { prepareImageFile } from '../lib/mindImage'
 import { useEditorStore } from '../store/editorStore'
 import { InlineEditor } from './InlineEditor'
+import { MindBlocks } from './MindBlocks'
 import { RichText } from './RichText'
 
 interface WidthDragState {
@@ -12,6 +17,67 @@ interface WidthDragState {
   startWidth: number
   anchor: 'left' | 'right'
   moved: boolean
+}
+
+interface DropHint {
+  targetId: string
+  position: MindDropPosition
+  kind: 'line' | 'box'
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+interface ReorderDragState {
+  pointerId: number
+  startX: number
+  startY: number
+  active: boolean
+  hint: DropHint | null
+  cleanup: () => void
+}
+
+/** 找到指针下方的其他主题，给出插入位置指示（同级前 / 后，中心主题显示外框表示成为一级分支） */
+function findDropHint(selfId: string, x: number, y: number): DropHint | null {
+  const wrappers = Array.from(document.querySelectorAll<HTMLElement>('.react-flow__node[data-id]'))
+  let best: { wrapper: HTMLElement; rect: DOMRect; dist: number } | null = null
+  for (const wrapper of wrappers) {
+    const id = wrapper.getAttribute('data-id')
+    if (!id || id === selfId) continue
+    if (!wrapper.querySelector('.mind-node')) continue
+    const rect = wrapper.getBoundingClientRect()
+    const tol = 10
+    if (x < rect.left - tol || x > rect.right + tol || y < rect.top - tol || y > rect.bottom + tol) continue
+    const dist = Math.hypot(x - (rect.left + rect.width / 2), y - (rect.top + rect.height / 2))
+    if (!best || dist < best.dist) best = { wrapper, rect, dist }
+  }
+  if (!best) return null
+  const hit = best
+  const targetEl = hit.wrapper.querySelector<HTMLElement>('.mind-node')
+  const isRoot = Boolean(targetEl?.classList.contains('level-0'))
+  const position: MindDropPosition = y < hit.rect.top + hit.rect.height / 2 ? 'before' : 'after'
+  const targetId = hit.wrapper.getAttribute('data-id') || ''
+  if (isRoot) {
+    return {
+      targetId,
+      position,
+      kind: 'box',
+      left: hit.rect.left - 4,
+      top: hit.rect.top - 4,
+      width: hit.rect.width + 8,
+      height: hit.rect.height + 8,
+    }
+  }
+  return {
+    targetId,
+    position,
+    kind: 'line',
+    left: hit.rect.left,
+    top: position === 'before' ? hit.rect.top - 5 : hit.rect.bottom + 1,
+    width: hit.rect.width,
+    height: 3,
+  }
 }
 
 export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
@@ -23,10 +89,24 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
   const commit = useEditorStore((s) => s.commit)
   const resizeMindNodeWidth = useEditorStore((s) => s.resizeMindNodeWidth)
   const finishMindResize = useEditorStore((s) => s.finishMindResize)
+  const addMindImageBlock = useEditorStore((s) => s.addMindImageBlock)
+  const moveMindNode = useEditorStore((s) => s.moveMindNode)
+  const docType = useEditorStore((s) => s.doc?.type)
   const reactFlow = useReactFlow()
 
   const rootRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<WidthDragState | null>(null)
+  const reorderRef = useRef<ReorderDragState | null>(null)
+  const [dropActive, setDropActive] = useState(false)
+  const [reordering, setReordering] = useState(false)
+  const [dragShift, setDragShift] = useState<{ dx: number; dy: number } | null>(null)
+  const [dropHint, setDropHint] = useState<DropHint | null>(null)
+
+  // 组件卸载时解绑拖拽监听
+  useEffect(() => () => reorderRef.current?.cleanup(), [])
+  const blocks = getMindBlocks(data)
+  const hasBlocks = blocks.length > 0
+  const hasText = Boolean(data.label)
   const sizingNode = { data: { ...data, level } }
   // 手动宽度不低于内容实际宽度（不换行宽度），上限不限
   const customWidth =
@@ -79,13 +159,147 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
     if (drag.moved) finishMindResize()
   }
 
+  // ---- 拖入图片文件：作为图片块插入当前主题 ----
+  const hasFileDrag = (e: ReactDragEvent<HTMLDivElement>) => {
+    const types = e.dataTransfer?.types
+    return !!types && Array.from(types).includes('Files')
+  }
+
+  const onDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasFileDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+    if (!dropActive) setDropActive(true)
+  }
+
+  const onDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    const next = e.relatedTarget as Node | null
+    if (next && e.currentTarget.contains(next)) return
+    setDropActive(false)
+  }
+
+  const onDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasFileDrag(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    setDropActive(false)
+    if (docType !== 'mind') return
+    const files = Array.from(e.dataTransfer?.files ?? []).filter((file) => file.type.startsWith('image/'))
+    if (!files.length) return
+    void (async () => {
+      for (const file of files) {
+        try {
+          const prepared = await prepareImageFile(file)
+          addMindImageBlock(id, {
+            src: prepared.src,
+            name: prepared.name,
+            width: prepared.width,
+            height: prepared.height,
+          })
+        } catch {
+          /* 忽略无法解析的图片文件 */
+        }
+      }
+    })()
+  }
+
+  // ---- 拖拽主题调整顺序：拖到其他主题上方 / 下方插入（同级重排或跨父移动） ----
+  const onReorderStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || docType !== 'mind' || level === 0 || editing) return
+    // 按钮、输入框、内容块、宽度手柄等交互区域不触发拖拽排序
+    const target = e.target as HTMLElement | null
+    if (
+      target?.closest(
+        '.nodrag, button, input, textarea, select, .mind-block, .mind-width-handle, .mind-toggle, [contenteditable="true"]',
+      )
+    ) {
+      return
+    }
+    if (reorderRef.current) return
+    const state: ReorderDragState = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      active: false,
+      hint: null,
+      cleanup: () => {},
+    }
+    const zoom = reactFlow.getZoom() || 1
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== state.pointerId) return
+      if (!state.active) {
+        if (Math.hypot(ev.clientX - state.startX, ev.clientY - state.startY) < 5) return
+        state.active = true
+        setReordering(true)
+        window.getSelection()?.removeAllRanges()
+        const wrapper = rootRef.current?.closest<HTMLElement>('.react-flow__node')
+        if (wrapper) wrapper.style.zIndex = '1000'
+        try {
+          rootRef.current?.setPointerCapture(ev.pointerId)
+        } catch {
+          /* 指针已释放时忽略 */
+        }
+      }
+      ev.preventDefault()
+      setDragShift({
+        dx: (ev.clientX - state.startX) / zoom,
+        dy: (ev.clientY - state.startY) / zoom,
+      })
+      const hint = findDropHint(id, ev.clientX, ev.clientY)
+      state.hint = hint
+      setDropHint(hint)
+    }
+
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== state.pointerId) return
+      state.cleanup()
+      if (!state.active) return
+      try {
+        rootRef.current?.releasePointerCapture(ev.pointerId)
+      } catch {
+        /* 指针已释放时忽略 */
+      }
+      const wrapper = rootRef.current?.closest<HTMLElement>('.react-flow__node')
+      if (wrapper) wrapper.style.zIndex = ''
+      setReordering(false)
+      setDragShift(null)
+      setDropHint(null)
+      // pointercancel 视为放弃本次拖拽，不落位
+      const hint = ev.type === 'pointercancel' ? null : state.hint
+      if (hint) moveMindNode(id, hint.targetId, hint.position)
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      if (reorderRef.current === state) reorderRef.current = null
+    }
+    state.cleanup = cleanup
+    reorderRef.current = state
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+  }
+
   return (
     <div
       ref={rootRef}
-      className={`mind-node level-${level} side-${data.side || 'right'} ${selected ? 'is-selected' : ''} ${
+      className={`mind-node nopan level-${level} side-${data.side || 'right'} ${selected ? 'is-selected' : ''} ${
         customWidth != null ? 'has-width' : ''
+      } ${hasBlocks ? 'has-blocks' : ''} ${dropActive ? 'is-drop-target' : ''} ${
+        reordering ? 'is-reordering' : ''
       }`}
-      style={customWidth != null ? { width: customWidth } : undefined}
+      style={{
+        ...(customWidth != null ? { width: customWidth } : {}),
+        ...(dragShift ? { transform: `translate(${dragShift.dx}px, ${dragShift.dy}px)` } : {}),
+      }}
+      onPointerDown={onReorderStart}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
       onDoubleClick={(e) => {
         e.stopPropagation()
         setEditingNode(id)
@@ -107,9 +321,10 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
       >
         {editing ? (
           <InlineEditor id={id} initial={data.label} rich={data.rich} />
-        ) : (
+        ) : hasText || !hasBlocks ? (
           <RichText label={data.label} rich={data.rich} />
-        )}
+        ) : null}
+        {hasBlocks && <MindBlocks nodeId={id} blocks={blocks} hasText={hasText || editing} />}
       </div>
       {selected && !editing && (
         <div
@@ -134,6 +349,20 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
           {data.collapsed ? '+' : '−'}
         </button>
       )}
+      {reordering &&
+        dropHint &&
+        createPortal(
+          <div
+            className={dropHint.kind === 'line' ? 'mind-drop-line' : 'mind-drop-box'}
+            style={{
+              left: dropHint.left,
+              top: dropHint.top,
+              width: dropHint.width,
+              height: dropHint.height,
+            }}
+          />,
+          document.body,
+        )}
     </div>
   )
 }

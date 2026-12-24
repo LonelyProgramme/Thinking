@@ -35,6 +35,7 @@ import {
   selectAllIn,
 } from '../lib/richTextDom'
 import { applyParagraphNumbering, detectParagraphNumbering } from '../lib/richTextNumbering'
+import { prepareImageFile } from '../lib/mindImage'
 import type { MindNumberFormat } from '../lib/mindNumbering'
 import { SelectionToolbar, type SelectionStyles, type ToolbarAnchor } from './SelectionToolbar'
 
@@ -109,6 +110,7 @@ function anchorFromRect(rect: DOMRect): ToolbarAnchor {
 export function InlineEditor({ id, initial, rich }: Props) {
   const updateNode = useEditorStore((s) => s.updateNode)
   const setEditingNode = useEditorStore((s) => s.setEditingNode)
+  const addMindImageBlock = useEditorStore((s) => s.addMindImageBlock)
   const docTheme = useEditorStore((s) => s.doc?.theme)
 
   const rootRef = useRef<HTMLDivElement>(null)
@@ -427,6 +429,39 @@ export function InlineEditor({ id, initial, rich }: Props) {
     e.preventDefault()
     const el = rootRef.current
     if (!el) return
+    // 剪贴板里是图片（如截图）：作为图片块插入主题内容，不当作文字粘贴
+    const imageFiles: File[] = []
+    for (const item of Array.from(e.clipboardData?.items ?? [])) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) imageFiles.push(file)
+      }
+    }
+    if (!imageFiles.length) {
+      for (const file of Array.from(e.clipboardData?.files ?? [])) {
+        if (file.type.startsWith('image/')) imageFiles.push(file)
+      }
+    }
+    if (imageFiles.length) {
+      // 仅思维导图主题支持图片块（文档类型由调用方保证；流程图节点不会出现主题）
+      if (useEditorStore.getState().doc?.type !== 'mind') return
+      void (async () => {
+        for (const file of imageFiles) {
+          try {
+            const prepared = await prepareImageFile(file)
+            addMindImageBlock(id, {
+              src: prepared.src,
+              name: prepared.name,
+              width: prepared.width,
+              height: prepared.height,
+            })
+          } catch {
+            /* 无法解析的剪贴板图片忽略 */
+          }
+        }
+      })()
+      return
+    }
     const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')
     if (!text) return
     if (insertTextAtSelection(el, text)) refreshFromSelection()
