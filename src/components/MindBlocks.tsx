@@ -13,6 +13,7 @@ import type { MindBlock, MindCodeBlock, MindImageBlock, MindTableBlock } from '.
 import { useEditorStore } from '../store/editorStore'
 import { normalizeTableRows } from '../lib/mindBlocks'
 import { prepareImageFile } from '../lib/mindImage'
+import { HighlightText } from './HighlightText'
 
 const CODE_LANGUAGES = [
   'javascript',
@@ -39,6 +40,8 @@ interface MindBlocksProps {
   blocks: MindBlock[]
   /** 主题文字是否存在（控制内容块上方的间距） */
   hasText: boolean
+  /** 搜索关键词：代码块 / 表格内的命中片段高亮 */
+  highlight?: string
 }
 
 interface BlockDialogShellProps {
@@ -305,7 +308,7 @@ function TableBlockDialog({ block, onCancel, onSave }: TableDialogProps) {
  * - 图片右上角可更换或删除；
  * - 双击内容块不会冒泡触发主题文字编辑。
  */
-export function MindBlocks({ nodeId, blocks, hasText }: MindBlocksProps) {
+export function MindBlocks({ nodeId, blocks, hasText, highlight }: MindBlocksProps) {
   const updateMindBlock = useEditorStore((s) => s.updateMindBlock)
   const removeMindBlock = useEditorStore((s) => s.removeMindBlock)
   const [editing, setEditing] = useState<{ id: string; type: 'code' | 'table' } | null>(null)
@@ -385,7 +388,9 @@ export function MindBlocks({ nodeId, blocks, hasText }: MindBlocksProps) {
       </div>
       {block.text ? (
         <pre className="mind-code-pre">
-          <code>{block.text}</code>
+          <code>
+            <HighlightText text={block.text} highlight={highlight} />
+          </code>
         </pre>
       ) : (
         <div className="mind-block-empty">空代码块：双击或点击编辑填写代码</div>
@@ -424,7 +429,7 @@ export function MindBlocks({ nodeId, blocks, hasText }: MindBlocksProps) {
                   <tr>
                     {rows[0].map((cell, c) => (
                       <th key={c} scope="col">
-                        {cell}
+                        <HighlightText text={cell} highlight={highlight} />
                       </th>
                     ))}
                   </tr>
@@ -434,7 +439,9 @@ export function MindBlocks({ nodeId, blocks, hasText }: MindBlocksProps) {
                     {rows.slice(1).map((row, r) => (
                       <tr key={r}>
                         {row.slice(0, cols).map((cell, c) => (
-                          <td key={c}>{cell}</td>
+                          <td key={c}>
+                            <HighlightText text={cell} highlight={highlight} />
+                          </td>
                         ))}
                       </tr>
                     ))}
@@ -446,7 +453,9 @@ export function MindBlocks({ nodeId, blocks, hasText }: MindBlocksProps) {
                 {rows.map((row, r) => (
                   <tr key={r}>
                     {row.map((cell, c) => (
-                      <td key={c}>{cell}</td>
+                      <td key={c}>
+                        <HighlightText text={cell} highlight={highlight} />
+                      </td>
                     ))}
                   </tr>
                 ))}

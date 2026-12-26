@@ -17,6 +17,8 @@ import type {
   MindBlock,
   MindCodeBlock,
   MindImageBlock,
+  MindLink,
+  MindLinkAnchor,
   MindStructure,
   MindTableBlock,
   MindTheme,
@@ -36,6 +38,15 @@ import {
   getMindBlocks,
   normalizeTableRows,
 } from '../lib/mindBlocks'
+import { buildMindOutline, sanitizeMindOutlineData, type MindOutline } from '../lib/mindOutline'
+import {
+  createMindLink,
+  normalizeKeyword,
+  sanitizeMindLinks,
+  shortNodeTitle,
+  type LinkFlashState,
+  type LinkJumpRequest,
+} from '../lib/mindLinks'
 
 // 主题所在层级（中心主题为 0 级）
 function nodeLevel(node: Node): number {
@@ -72,6 +83,9 @@ export type AlignType =
 
 /** 内部剪贴板（不走系统剪贴板，避免权限问题） */
 let clipboard: { nodes: Node[]; edges: Edge[] } | null = null
+
+/** 双向链接跳转 / 高亮的递增令牌（用于连续触发同一目标时也能重新响应） */
+let linkSeq = 0
 
 function mindEdge(theme: MindTheme, source: string, target: string): Edge {
   const color = MIND_THEMES[theme].edge
@@ -110,6 +124,22 @@ function withMindBlocks(node: Node, blocks: MindBlock[]): Node {
   return { ...node, data: { ...node.data, blocks } }
 }
 
+/** 写入正文标题折叠状态；空数组时删除字段，保持节点数据干净 */
+function withFoldedHeadings<T extends Node>(node: T, foldedKeys: string[]): T {
+  const data: Record<string, unknown> = { ...node.data }
+  if (foldedKeys.length) data.foldedHeadings = foldedKeys
+  else delete data.foldedHeadings
+  return { ...node, data }
+}
+
+function outlineOfNode(node: Node): MindOutline {
+  return buildMindOutline({
+    label: node.data?.label,
+    headingOverrides: node.data?.headingOverrides,
+    foldedHeadings: node.data?.foldedHeadings,
+  })
+}
+
 function nodeSize(n: Node): { w: number; h: number } {
   return {
     w: n.width ?? n.measured?.width ?? 140,
@@ -128,6 +158,12 @@ interface EditorState {
   editingNodeId: string | null
   savedAt: number | null
   dirty: boolean
+  /** 思维导图双向链接（主题 / 标题锚点），随文档自动保存 */
+  links: MindLink[]
+  /** 待导航器消费的链接跳转请求 */
+  pendingLinkJump: LinkJumpRequest | null
+  /** 跳转后的短暂高亮状态 */
+  linkFlash: LinkFlashState | null
 
   loadDoc: (doc: DiagramDoc) => void
   onNodesChange: (changes: NodeChange[]) => void
@@ -173,6 +209,30 @@ interface EditorState {
   updateMindBlock: (nodeId: string, blockId: string, patch: Record<string, unknown>) => void
   /** 删除内容块 */
   removeMindBlock: (nodeId: string, blockId: string) => void
+  /** 开启 / 关闭某主题的「分支搜索」（可撤销）：开启后主题左上角显示搜索徽章，并出现在搜索范围下拉中 */
+  setMindSearchEnabled: (nodeId: string, enabled: boolean) => void
+  /** 展开 nodeId 的折叠祖先并重排（搜索定位用，不记撤销快照）；返回是否发生了展开 */
+  expandMindAncestors: (nodeId: string) => boolean
+  /** 折叠 / 展开主题正文内的某个标题（不记撤销快照；状态随文档保存） */
+  toggleMindHeadingFold: (nodeId: string, headingKey: string) => void
+  /** 展开主题正文内指定的折叠标题（搜索定位自动展开用，不记撤销快照） */
+  expandFoldedHeadings: (nodeId: string, headingKeys: string[]) => void
+  /** 折叠全部最外层可折叠标题（不记撤销快照） */
+  collapseAllMindHeadings: (nodeId: string) => void
+  /** 展开主题正文内所有已折叠标题（不记撤销快照） */
+  expandAllMindHeadings: (nodeId: string) => void
+  /** 新建双向链接（own ⇄ target）；两端相同或已存在时返回 false */
+  addMindLink: (own: MindLinkAnchor, target: MindLinkAnchor) => boolean
+  /** 解除一条双向链接（两端同时解除） */
+  removeMindLink: (linkId: string) => void
+  /** 请求跳转到某主题 / 标题（由画布导航器统一处理展开、居中、高亮与返回栈） */
+  requestLinkJump: (target: MindLinkAnchor, fromLabel: string) => void
+  /** 导航器消费完跳转请求后清除 */
+  consumeLinkJump: (token: number) => void
+  /** 高亮链接目标（传 headingKey 高亮对应标题行；传 keyword 高亮正文中的关键字；都不传高亮整个主题）；返回令牌 */
+  flashLinkTarget: (nodeId: string, headingKey?: string, keyword?: string) => number
+  /** 清除高亮；传 token 时仅清除对应的那次高亮 */
+  clearLinkFlash: (token?: number) => void
   /** 给指定主题的直接子主题添加序号；format 传 null 表示清除已有编号 */
   numberMindChildren: (nodeId: string, format: MindNumberFormat | null) => void
   /** 实时调整主题宽度（不记撤销快照，拖拽过程中调用）；按层级生效，同层级主题共用宽度；anchor 表示保持哪条边不动 */
@@ -197,6 +257,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   editingNodeId: null,
   savedAt: null,
   dirty: false,
+  links: [],
+  pendingLinkJump: null,
+  linkFlash: null,
 
   loadDoc: (doc) => {
     let nodes = doc.nodes as Node[]
@@ -217,6 +280,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       editingNodeId: null,
       savedAt: doc.updatedAt,
       dirty: false,
+      links: doc.type === 'mind' ? sanitizeMindLinks(doc.links, nodes) : [],
+      pendingLinkJump: null,
+      linkFlash: null,
     })
   },
 
@@ -230,6 +296,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const doc = get().doc
     if (
       doc?.type === 'mind' &&
+      !get().editingNodeId &&
       changes.some((c) => {
         if (c.type !== 'dimensions' || !c.dimensions) return false
         const prev = prevNodes.find((n) => n.id === c.id)
@@ -334,7 +401,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   setSelected: (nodeId, edgeId = null) => set({ selectedNodeId: nodeId, selectedEdgeId: edgeId }),
 
-  setEditingNode: (nodeId) => set({ editingNodeId: nodeId }),
+  setEditingNode: (nodeId) => {
+    const prev = get().editingNodeId
+    if (prev === nodeId) return
+    const patch: Partial<EditorState> = { editingNodeId: nodeId }
+    // 结束编辑后按节点真实尺寸重排一次（编辑期间会暂缓尺寸变化重排，避免编辑时整图错位）
+    if (prev && nodeId === null) {
+      const { doc, nodes, edges } = get()
+      if (doc?.type === 'mind') {
+        const result = mindLayoutPipeline(nodes, edges, doc.mindStructure ?? 'both')
+        patch.nodes = result.nodes
+        patch.edges = result.edges
+      }
+    }
+    set(patch)
+  },
 
   addFlowNode: (shape, position, label) => {
     get().commit()
@@ -372,6 +453,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ) {
           nextData.width = clampMindNodeWidth({ data: nextData }, nextData.width)
         }
+        // 标题覆盖 / 折叠状态以段落文字 + 序号定位：文字改动后自动剔除失效项
+        if (n.type === 'mindNode') sanitizeMindOutlineData(nextData)
         return { ...n, data: nextData }
       }),
       dirty: true,
@@ -571,7 +654,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const nextNodes = nodes.filter((n) => !remove.has(n.id))
       const nextEdges = edges.filter((e) => !remove.has(e.source) && !remove.has(e.target))
       const result = mindLayoutPipeline(nextNodes, nextEdges, doc.mindStructure ?? 'both')
-      set({ nodes: result.nodes, edges: result.edges, selectedNodeId: null, dirty: true })
+      set({
+        nodes: result.nodes,
+        edges: result.edges,
+        links: sanitizeMindLinks(get().links, result.nodes),
+        selectedNodeId: null,
+        dirty: true,
+      })
       return
     }
     get().commit()
@@ -615,6 +704,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       set({
         nodes: result.nodes,
         edges: result.edges,
+        links: sanitizeMindLinks(get().links, result.nodes),
         selectedNodeId: null,
         selectedEdgeId: null,
         editingNodeId: null,
@@ -817,12 +907,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   getDoc: (viewport) => {
-    const { doc, nodes, edges } = get()
+    const { doc, nodes, edges, links } = get()
     if (!doc) return null
+    const cleanLinks = doc.type === 'mind' ? sanitizeMindLinks(links, nodes) : []
     return {
       ...doc,
       nodes: nodes as AnyDiagramNode[],
       edges,
+      links: cleanLinks.length ? cleanLinks : undefined,
       viewport: viewport || doc.viewport,
       updatedAt: Date.now(),
     }
@@ -989,6 +1081,189 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     )
     const result = mindLayoutPipeline(updated, edges, doc?.mindStructure ?? 'both')
     set({ nodes: result.nodes, edges: result.edges, dirty: true })
+  },
+
+  toggleMindHeadingFold: (nodeId, headingKey) => {
+    const { nodes, doc } = get()
+    if (doc?.type !== 'mind') return
+    const target = nodes.find((n) => n.id === nodeId)
+    if (!target) return
+    const outline = outlineOfNode(target)
+    const heading = outline.headings.find((h) => h.key === headingKey && h.foldable)
+    if (!heading) return
+    const nextKeys = new Set(outline.foldedKeys)
+    if (heading.folded) nextKeys.delete(headingKey)
+    else nextKeys.add(headingKey)
+    const folded = outline.headings
+      .filter((h) => h.foldable && nextKeys.has(h.key))
+      .map((h) => h.key)
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withFoldedHeadings(n, folded) : n)),
+      dirty: true,
+    })
+  },
+
+  expandFoldedHeadings: (nodeId, headingKeys) => {
+    if (!headingKeys.length) return
+    const { nodes, doc } = get()
+    if (doc?.type !== 'mind') return
+    const target = nodes.find((n) => n.id === nodeId)
+    if (!target) return
+    const remove = new Set(headingKeys)
+    const outline = outlineOfNode(target)
+    const folded = outline.foldedKeys.filter((key) => !remove.has(key))
+    if (folded.length === outline.foldedKeys.length) return
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withFoldedHeadings(n, folded) : n)),
+      dirty: true,
+    })
+  },
+
+  collapseAllMindHeadings: (nodeId) => {
+    const { nodes, doc } = get()
+    if (doc?.type !== 'mind') return
+    const target = nodes.find((n) => n.id === nodeId)
+    if (!target) return
+    const outline = outlineOfNode(target)
+    if (!outline.topLevelFoldableKeys.length) return
+    const nextKeys = new Set(outline.foldedKeys)
+    for (const key of outline.topLevelFoldableKeys) nextKeys.add(key)
+    if (nextKeys.size === outline.foldedKeys.length && outline.foldedKeys.every((k) => nextKeys.has(k))) return
+    const folded = outline.headings
+      .filter((h) => h.foldable && nextKeys.has(h.key))
+      .map((h) => h.key)
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withFoldedHeadings(n, folded) : n)),
+      dirty: true,
+    })
+  },
+
+  expandAllMindHeadings: (nodeId) => {
+    const { nodes, doc } = get()
+    if (doc?.type !== 'mind') return
+    const target = nodes.find((n) => n.id === nodeId)
+    if (!target) return
+    const outline = outlineOfNode(target)
+    if (!outline.foldedKeys.length && !(Array.isArray(target.data.foldedHeadings) && target.data.foldedHeadings.length)) return
+    set({
+      nodes: nodes.map((n) => (n.id === nodeId ? withFoldedHeadings(n, []) : n)),
+      dirty: true,
+    })
+  },
+
+  addMindLink: (own, target) => {
+    const { doc, nodes, links } = get()
+    if (doc?.type !== 'mind') return false
+    const mindNodes = nodes.filter((n) => n.type === 'mindNode')
+    const findNode = (nodeId: string) => mindNodes.find((n) => n.id === nodeId)
+    if (!findNode(own.nodeId) || !findNode(target.nodeId)) return false
+    const normalize = (anchor: MindLinkAnchor): MindLinkAnchor => {
+      const keyword = anchor.keyword ? normalizeKeyword(anchor.keyword) : ''
+      if (keyword) {
+        return { nodeId: anchor.nodeId, keyword, label: keyword }
+      }
+      if (anchor.headingKey) {
+        const node = findNode(anchor.nodeId)
+        const heading = node
+          ? outlineOfNode(node).headings.find((h) => h.key === anchor.headingKey)
+          : undefined
+        return {
+          nodeId: anchor.nodeId,
+          headingKey: anchor.headingKey,
+          label: (anchor.label || heading?.trimmed || '标题').trim().slice(0, 80),
+        }
+      }
+      const node = findNode(anchor.nodeId)
+      return {
+        nodeId: anchor.nodeId,
+        label: (anchor.label || shortNodeTitle(String(node?.data?.label ?? ''), 24))
+          .trim()
+          .slice(0, 80),
+      }
+    }
+    const result = createMindLink(links, normalize(own), normalize(target), uid('lk'), nodes)
+    if (!result.created) return false
+    set({ links: result.links, dirty: true })
+    return true
+  },
+
+  removeMindLink: (linkId) => {
+    const { doc, links } = get()
+    if (doc?.type !== 'mind') return
+    if (!links.some((link) => link.id === linkId)) return
+    set({ links: links.filter((link) => link.id !== linkId), dirty: true })
+  },
+
+  requestLinkJump: (target, fromLabel) => {
+    if (get().doc?.type !== 'mind') return
+    linkSeq += 1
+    set({
+      pendingLinkJump: { token: linkSeq, target: { ...target }, fromLabel },
+    })
+  },
+
+  consumeLinkJump: (token) => {
+    const pending = get().pendingLinkJump
+    if (pending && pending.token === token) set({ pendingLinkJump: null })
+  },
+
+  flashLinkTarget: (nodeId, headingKey, keyword) => {
+    linkSeq += 1
+    const token = linkSeq
+    const kw = keyword ? normalizeKeyword(keyword) : ''
+    set({
+      linkFlash: {
+        token,
+        nodeId,
+        ...(kw ? { keyword: kw } : headingKey ? { headingKey } : {}),
+      },
+    })
+    return token
+  },
+
+  clearLinkFlash: (token) => {
+    const current = get().linkFlash
+    if (!current) return
+    if (token !== undefined && current.token !== token) return
+    set({ linkFlash: null })
+  },
+
+  setMindSearchEnabled: (nodeId, enabled) => {
+    const { nodes, doc } = get()
+    if (doc?.type !== 'mind') return
+    const target = nodes.find((n) => n.id === nodeId)
+    if (!target) return
+    if (Boolean(target.data.searchEnabled) === enabled) return
+    get().commit()
+    const nextNodes = nodes.map((n) =>
+      n.id === nodeId ? { ...n, data: { ...n.data, searchEnabled: enabled } } : n,
+    )
+    set({ nodes: nextNodes, dirty: true })
+  },
+
+  expandMindAncestors: (nodeId) => {
+    const { nodes, edges, doc } = get()
+    if (doc?.type !== 'mind') return false
+    const nodeById = new Map(nodes.map((n) => [n.id, n]))
+    if (!nodeById.has(nodeId)) return false
+    const parentOf = new Map<string, string>()
+    for (const edge of edges) parentOf.set(edge.target, edge.source)
+    const collapsedIds = new Set<string>()
+    const seen = new Set<string>([nodeId])
+    let cur = parentOf.get(nodeId)
+    while (cur && !seen.has(cur)) {
+      seen.add(cur)
+      if (nodeById.get(cur)?.data.collapsed) collapsedIds.add(cur)
+      cur = parentOf.get(cur)
+    }
+    if (!collapsedIds.size) return false
+    const expanded = nodes.map((n) =>
+      collapsedIds.has(n.id) ? { ...n, data: { ...n.data, collapsed: false } } : n,
+    )
+    const result = mindLayoutPipeline(expanded, edges, doc.mindStructure ?? 'both')
+    // 搜索定位触发的自动展开不进撤销栈，只标记文档已变更以便自动保存
+    set({ nodes: result.nodes, edges: result.edges, dirty: true })
+    return true
   },
 
   setMindTheme: (theme) => {

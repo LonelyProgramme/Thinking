@@ -11,3 +11,7 @@ dist
 
 # 本地启动备注
 启动命令.txt
+
+# 一键启动 exe 与构建临时目录（npm run build:exe 生成）
+/Thinking.exe
+/_build/

@@ -19,9 +19,12 @@ import { downloadJSON, downloadPNG, downloadSVG, downloadXMind } from '../lib/ex
 import { readXMindFile } from '../lib/xmindImport'
 import { SHAPE_MAP } from '../lib/shapes'
 import { useEditorStore } from '../store/editorStore'
+import { useSearchStore } from '../store/searchStore'
 import { FlowNodeView } from './FlowNodeView'
 import { MindNodeView } from './MindNodeView'
 import { MindBranchEdge } from './MindBranchEdge'
+import { MindSearchPanel } from './MindSearchPanel'
+import { MindLinkNavigator } from './MindLinkNavigator'
 import { NodeLibrary } from './NodeLibrary'
 import { MindPanel } from './MindPanel'
 import { PropertiesPanel } from './PropertiesPanel'
@@ -79,6 +82,7 @@ function EditorInner({ docId, onBack, onOpen }: Props) {
   const addMindSibling = useEditorStore((s) => s.addMindSibling)
   const getDocSnapshot = useEditorStore((s) => s.getDoc)
   const markSaved = useEditorStore((s) => s.markSaved)
+  const openSearch = useSearchStore((s) => s.openSearch)
 
   const [direction, setDirection] = useState<LayoutDirection>('TB')
   const [snapGrid, setSnapGrid] = useState(false)
@@ -136,6 +140,12 @@ function EditorInner({ docId, onBack, onOpen }: Props) {
     }
   }, [])
 
+  // 打开文档 / 切换文档类型时清空搜索状态，避免上一个文档的关键词与高亮残留
+  useEffect(() => {
+    const state = useSearchStore.getState()
+    if (state.open) state.closeSearch()
+  }, [docId, doc?.type])
+
   // 首次打开适应画布（缩放受限，保证初始可读性）
   useEffect(() => {
     if (!doc?.id) return
@@ -176,6 +186,10 @@ function EditorInner({ docId, onBack, onOpen }: Props) {
       } else if (mod && key === 'd') {
         e.preventDefault()
         if (selectedNodeId) duplicateNode(selectedNodeId)
+      } else if (mod && key === 'f' && doc?.type === 'mind') {
+        // 思维导图分支搜索：Ctrl+F 打开搜索栏（焦点在输入框内时不会走到这里）
+        e.preventDefault()
+        openSearch()
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
         deleteSelected()
@@ -211,6 +225,7 @@ function EditorInner({ docId, onBack, onOpen }: Props) {
     addMindSibling,
     setSelected,
     setEditingNode,
+    openSearch,
   ])
 
   const onDrop = useCallback(
@@ -369,6 +384,8 @@ function EditorInner({ docId, onBack, onOpen }: Props) {
               nodeStrokeWidth={0}
             />
           </ReactFlow>
+          {doc?.type === 'mind' && <MindSearchPanel />}
+          {doc?.type === 'mind' && <MindLinkNavigator />}
           {doc?.type === 'flow' && nodes.length === 0 && (
             <div className="empty-canvas">
               <div className="empty-canvas-icon">＋</div>

@@ -9,17 +9,33 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
-import type { MindTheme, TextRun } from '../types'
+import type { MindHeadingOverride, MindTheme, TextRun } from '../types'
 import { useEditorStore } from '../store/editorStore'
 import { MIND_THEMES } from '../lib/mindTheme'
 import {
+  applyHeadingAction,
+  buildMindOutline,
+  getSelectionHeadingInfo,
+  type HeadingApplyAction,
+  type SelectionHeadingInfo,
+} from '../lib/mindOutline'
+import {
+  buildEditFoldSetup,
+  composeFullRuns,
+  expandEditFold,
+  foldChipHtml,
+  resolveFoldedKeys,
+  runsToEditorHtml,
+  type EditFold,
+} from '../lib/mindEditFolds'
+import {
+  FOLD_ANCHOR,
   clearRunStyles,
   formatRuns,
   normalizeRuns,
   runsFromLabel,
   runsInRange,
   runsText,
-  runsToHtml,
   styleAtOffset,
   trimTrailingRuns,
   type RunStyleKey,
@@ -43,6 +59,10 @@ interface Props {
   id: string
   initial: string
   rich?: TextRun[]
+  /** 现有手动标题覆盖（编辑中应用「标题」菜单后随内容一起提交） */
+  headingOverrides?: MindHeadingOverride[]
+  /** 现有折叠标题列表（编辑时折叠区间不展开，仍以占位条显示） */
+  foldedHeadings?: string[]
 }
 
 interface BaseStyle {
@@ -56,8 +76,30 @@ interface TextRange {
   end: number
 }
 
-// 工具栏宽度约 400px（含段落编号按钮），居中定位时两侧需预留足够边距
-const TOOLBAR_H_EDGE_MARGIN = 224
+// 工具栏宽度约 460px（含段落编号、标题菜单按钮），居中定位时两侧需预留足够边距
+const TOOLBAR_H_EDGE_MARGIN = 268
+
+const EMPTY_HEADING_INFO: SelectionHeadingInfo = {
+  selection: [],
+  allHeading: false,
+  level: null,
+  mixed: false,
+}
+
+/** 标题覆盖的规范化签名：用于判断编辑期间是否改动过（忽略顺序） */
+function overrideSignature(list: MindHeadingOverride[]): string {
+  return list
+    .map((o) => `${o.level}|${o.occurrence}|${o.text}`)
+    .sort()
+    .join('\n')
+}
+
+function copyOverrides(list: MindHeadingOverride[] | undefined): MindHeadingOverride[] {
+  if (!list || !list.length) return []
+  return list
+    .filter((o) => o && typeof o.text === 'string' && o.text.trim() !== '')
+    .map((o) => ({ text: o.text.trim(), occurrence: o.occurrence, level: o.level }))
+}
 
 function readBaseStyle(el: HTMLElement): BaseStyle {
   const cs = window.getComputedStyle(el)
@@ -107,7 +149,7 @@ function anchorFromRect(rect: DOMRect): ToolbarAnchor {
  * - DOM 只保留文本与带行内样式的 span，提交时序列化成 TextRun[] 与纯文本 label；
  * - Enter 提交、Shift+Enter 换行、Escape 取消、点击编辑区/工具栏以外区域自动提交。
  */
-export function InlineEditor({ id, initial, rich }: Props) {
+export function InlineEditor({ id, initial, rich, headingOverrides, foldedHeadings }: Props) {
   const updateNode = useEditorStore((s) => s.updateNode)
   const setEditingNode = useEditorStore((s) => s.setEditingNode)
   const addMindImageBlock = useEditorStore((s) => s.addMindImageBlock)
@@ -134,13 +176,34 @@ export function InlineEditor({ id, initial, rich }: Props) {
     fontSize: 14,
     color: '#1e293b',
   })
+  const [headingInfo, setHeadingInfo] = useState<SelectionHeadingInfo>(EMPTY_HEADING_INFO)
 
   const initialRuns = useMemo(
     () => (rich && rich.length ? rich : runsFromLabel(initial)),
     [rich, initial],
   )
-  const initialHtml = useMemo(() => runsToHtml(initialRuns), [initialRuns])
+  const initialOverrides = useMemo(() => copyOverrides(headingOverrides), [headingOverrides])
+  // 进入编辑时按现有折叠状态把隐藏区间抽到 folds 中：编辑区只渲染可见文字 + 占位条
+  const initialFoldSetup = useMemo(() => {
+    const outline = buildMindOutline({
+      label: initial,
+      headingOverrides: initialOverrides,
+      foldedHeadings,
+    })
+    return {
+      ...buildEditFoldSetup(outline, initialRuns),
+      initialFoldedKeys: outline.foldedKeys,
+    }
+  }, [initial, initialRuns, initialOverrides, foldedHeadings])
+  const initialHtml = useMemo(
+    () => runsToEditorHtml(initialFoldSetup.visibleRuns, initialFoldSetup.folds),
+    [initialFoldSetup],
+  )
   const initialRich = useMemo(() => normalizeRuns(initialRuns), [initialRuns])
+  const overridesRef = useRef<MindHeadingOverride[]>(initialOverrides)
+  const foldsRef = useRef<EditFold[]>(initialFoldSetup.folds)
+  const initialFoldedKeysRef = useRef<string[]>(initialFoldSetup.initialFoldedKeys)
+  const initialNestedKeysRef = useRef<string[]>(initialFoldSetup.nestedKeys)
   const swatches = useMemo(() => styleSwatches(docTheme), [docTheme])
 
   useEffect(() => {
@@ -157,6 +220,68 @@ export function InlineEditor({ id, initial, rich }: Props) {
     setPaletteOpen(false)
     paletteOpenRef.current = false
     setNumbering(null)
+    setHeadingInfo(EMPTY_HEADING_INFO)
+  }, [])
+
+  /** 生成编辑区 HTML：把 runs 中的锚点字符还原成折叠占位条 */
+  const renderHtml = useCallback(
+    (runs: TextRun[]) => runsToEditorHtml(runs, foldsRef.current),
+    [],
+  )
+
+  /**
+   * 修复被浏览器误删的折叠占位条（如全选后删除、退格跨越占位条等）：
+   * 在隐藏内容不受影响的前提下，把缺失的占位条补回光标处。
+   */
+  const syncFoldAnchors = useCallback((el: HTMLElement): boolean => {
+    const folds = foldsRef.current
+    if (!folds.length) return false
+    const present = new Set<string>()
+    el.querySelectorAll('[data-ce-ui="fold"]').forEach((node) => {
+      const id = node.getAttribute('data-ce-fold')
+      if (id != null) present.add(id)
+    })
+    const missing = folds.filter((fold) => !present.has(String(fold.id)))
+    if (!missing.length) return false
+
+    const sel = window.getSelection()
+    let range: Range | null = null
+    if (sel && sel.rangeCount > 0) {
+      const current = sel.getRangeAt(0)
+      if (el.contains(current.endContainer)) {
+        const endEl =
+          current.endContainer.nodeType === Node.ELEMENT_NODE
+            ? (current.endContainer as Element)
+            : current.endContainer.parentElement
+        const insideChip = endEl && el.contains(endEl) ? endEl.closest('[data-ce-ui="fold"]') : null
+        range = document.createRange()
+        if (insideChip) {
+          range.setStartAfter(insideChip)
+        } else {
+          range.setStart(current.endContainer, current.endOffset)
+        }
+        range.collapse(true)
+      }
+    }
+    if (!range) {
+      range = document.createRange()
+      range.selectNodeContents(el)
+      range.collapse(false)
+    }
+    for (const fold of missing) {
+      const holder = document.createElement('span')
+      holder.innerHTML = foldChipHtml(fold)
+      const node = holder.firstElementChild
+      if (!node) continue
+      range.insertNode(node)
+      range.setStartAfter(node)
+      range.collapse(true)
+    }
+    if (sel) {
+      sel.removeAllRanges()
+      sel.addRange(range)
+    }
+    return true
   }, [])
 
   /** 根据编辑区当前原生选区刷新工具栏状态与位置；选区折叠时隐藏工具栏 */
@@ -176,6 +301,16 @@ export function InlineEditor({ id, initial, rich }: Props) {
     activeRangeRef.current = range
     setStyles(stylesAt(runs, range.start, base))
     setNumbering(detectParagraphNumbering(runs, range.start, range.end))
+    // 标题识别基于完整文本（含被折叠隐藏的段落），选区偏移需从可见文字映射回完整文本
+    const full = composeFullRuns(runs, foldsRef.current)
+    setHeadingInfo(
+      getSelectionHeadingInfo(
+        full.text,
+        full.mapOffset(range.start),
+        full.mapOffset(range.end),
+        overridesRef.current,
+      ),
+    )
     const rect = measureRangeRect(el, range.start, range.end)
     if (!rect || (rect.width === 0 && rect.height === 0)) {
       setVisible(false)
@@ -190,24 +325,57 @@ export function InlineEditor({ id, initial, rich }: Props) {
     const base = baseRef.current ?? readBaseStyle(el)
     setStyles(stylesAt(runs, range.start, base))
     setNumbering(detectParagraphNumbering(runs, range.start, range.end))
+    const full = composeFullRuns(runs, foldsRef.current)
+    setHeadingInfo(
+      getSelectionHeadingInfo(
+        full.text,
+        full.mapOffset(range.start),
+        full.mapOffset(range.end),
+        overridesRef.current,
+      ),
+    )
     const rect = measureRangeRect(el, range.start, range.end)
     if (rect && (rect.width > 0 || rect.height > 0)) {
       setAnchor(anchorFromRect(rect))
     }
   }, [])
 
+  /** 编辑中点击占位条展开对应标题：把隐藏内容还原为可见文字，继续编辑（提交后持久化为已展开） */
+  const expandFoldAt = useCallback(
+    (index: number) => {
+      const el = rootRef.current
+      if (!el) return
+      syncFoldAnchors(el)
+      const runs = readRunsFromDom(el)
+      const expanded = expandEditFold(runs, foldsRef.current, index)
+      if (!expanded) return
+      foldsRef.current = expanded.folds
+      el.innerHTML = runsToEditorHtml(expanded.runs, expanded.folds)
+      restoreSelectionByOffsets(el, expanded.caret, expanded.caret, true)
+      activeRangeRef.current = null
+      setVisible(false)
+      setPaletteOpen(false)
+      paletteOpenRef.current = false
+      setNumbering(null)
+      setHeadingInfo(EMPTY_HEADING_INFO)
+      readyRef.current = true
+    },
+    [syncFoldAnchors],
+  )
+
   const applyPatch = useCallback(
     (patch: RunStylePatch, restoreFocus: boolean) => {
       const el = rootRef.current
       const range = activeRangeRef.current
       if (!el || !range) return
+      syncFoldAnchors(el)
       const runs = readRunsFromDom(el)
       const next = formatRuns(runs, range.start, range.end, patch)
-      el.innerHTML = runsToHtml(next)
+      el.innerHTML = renderHtml(next)
       if (restoreFocus) restoreSelectionByOffsets(el, range.start, range.end, true)
       updateToolbarFromRuns(next, range, el)
     },
-    [updateToolbarFromRuns],
+    [renderHtml, syncFoldAnchors, updateToolbarFromRuns],
   )
 
   const toggleStyle = useCallback(
@@ -215,6 +383,7 @@ export function InlineEditor({ id, initial, rich }: Props) {
       const el = rootRef.current
       const range = activeRangeRef.current
       if (!el || !range) return
+      syncFoldAnchors(el)
       refreshFromSelection()
       const activeRange = activeRangeRef.current
       if (!activeRange) return
@@ -227,19 +396,20 @@ export function InlineEditor({ id, initial, rich }: Props) {
       )
       applyPatch({ [key]: !allOn } as RunStylePatch, true)
     },
-    [applyPatch, refreshFromSelection],
+    [applyPatch, refreshFromSelection, syncFoldAnchors],
   )
 
   const clearFormat = useCallback(() => {
     const el = rootRef.current
     const range = activeRangeRef.current
     if (!el || !range) return
+    syncFoldAnchors(el)
     const runs = readRunsFromDom(el)
     const next = clearRunStyles(runs, range.start, range.end)
-    el.innerHTML = runsToHtml(next)
+    el.innerHTML = renderHtml(next)
     restoreSelectionByOffsets(el, range.start, range.end, true)
     updateToolbarFromRuns(next, range, el)
-  }, [updateToolbarFromRuns])
+  }, [renderHtml, syncFoldAnchors, updateToolbarFromRuns])
 
   /** 按段落添加/清除编号：作用于选区覆盖到的段落，编号沿用段落首字的局部样式 */
   const applyNumbering = useCallback(
@@ -247,16 +417,17 @@ export function InlineEditor({ id, initial, rich }: Props) {
       const el = rootRef.current
       const range = activeRangeRef.current
       if (!el || !range) return
+      syncFoldAnchors(el)
       const runs = readRunsFromDom(el)
       const result = applyParagraphNumbering(runs, range.start, range.end, format)
       setNumbering(result.active)
       if (!result.changed) return
-      el.innerHTML = runsToHtml(result.runs)
+      el.innerHTML = renderHtml(result.runs)
       activeRangeRef.current = result.range
       restoreSelectionByOffsets(el, result.range.start, result.range.end, true)
       updateToolbarFromRuns(result.runs, result.range, el)
     },
-    [updateToolbarFromRuns],
+    [renderHtml, syncFoldAnchors, updateToolbarFromRuns],
   )
 
   const refocus = useCallback(() => {
@@ -266,6 +437,27 @@ export function InlineEditor({ id, initial, rich }: Props) {
     const range = activeRangeRef.current
     if (range) restoreSelectionByOffsets(el, range.start, range.end, true)
   }, [])
+
+  /** 把选区覆盖到的段落设为标题 / 取消标题 / 恢复自动识别（编辑中仅记在 overridesRef，提交时保存） */
+  const applyHeading = useCallback(
+    (action: HeadingApplyAction) => {
+      const el = rootRef.current
+      const range = activeRangeRef.current
+      if (!el || !range) return
+      syncFoldAnchors(el)
+      const runs = readRunsFromDom(el)
+      const full = composeFullRuns(runs, foldsRef.current)
+      const start = full.mapOffset(range.start)
+      const end = full.mapOffset(range.end)
+      const next = applyHeadingAction(full.text, start, end, overridesRef.current, action)
+      overridesRef.current = next ?? []
+      setHeadingInfo(
+        getSelectionHeadingInfo(full.text, start, end, overridesRef.current),
+      )
+      refocus()
+    },
+    [refocus, syncFoldAnchors],
+  )
 
   const togglePalette = useCallback(() => {
     setPaletteOpen((open) => {
@@ -281,20 +473,46 @@ export function InlineEditor({ id, initial, rich }: Props) {
       doneRef.current = true
       const el = rootRef.current
       if (save && el) {
-        const trimmed = trimTrailingRuns(readRunsFromDom(el))
+        syncFoldAnchors(el)
+        // 把可见文字（含锚点）与折叠隐藏内容拼回完整内容后再保存
+        const visible = readRunsFromDom(el)
+        const full = composeFullRuns(visible, foldsRef.current)
+        const trimmed = trimTrailingRuns(full.runs)
         const text = runsText(trimmed)
         if (text) {
           const nextRich = normalizeRuns(trimmed)
+          const nextOverrides = overridesRef.current.length ? overridesRef.current : undefined
+          const anchorCount = Math.min(full.sentinelPositions.length, foldsRef.current.length)
+          const anchorStarts = full.sentinelPositions
+            .slice(0, anchorCount)
+            .map((pos) => full.mapOffset(pos))
+          const nextFolded = resolveFoldedKeys(
+            text,
+            nextOverrides,
+            anchorStarts,
+            initialNestedKeysRef.current,
+          )
+          const foldedChanged =
+            JSON.stringify(nextFolded ?? []) !== JSON.stringify(initialFoldedKeysRef.current)
           const changed =
             text !== initial ||
-            JSON.stringify(nextRich ?? null) !== JSON.stringify(initialRich ?? null)
-          // rich 显式传入（可为 undefined），updateNode 据此保留或清除局部样式
-          if (changed) updateNode(id, { label: text, rich: nextRich })
+            JSON.stringify(nextRich ?? null) !== JSON.stringify(initialRich ?? null) ||
+            overrideSignature(overridesRef.current) !== overrideSignature(initialOverrides) ||
+            foldedChanged
+          // rich / headingOverrides / foldedHeadings 显式传入（可为 undefined），updateNode 据此保留或清除
+          if (changed) {
+            updateNode(id, {
+              label: text,
+              rich: nextRich,
+              headingOverrides: nextOverrides,
+              foldedHeadings: nextFolded,
+            })
+          }
         }
       }
       setEditingNode(null)
     },
-    [id, initial, initialRich, updateNode, setEditingNode],
+    [id, initial, initialRich, initialOverrides, updateNode, setEditingNode, syncFoldAnchors],
   )
   const finishRef = useRef(finish)
   finishRef.current = finish
@@ -333,6 +551,8 @@ export function InlineEditor({ id, initial, rich }: Props) {
       if (!el || !target) return
       if (el.contains(target)) return
       if (target instanceof Element && target.closest('[data-rich-toolbar]')) return
+      // 顶部工具栏「关键字链接」按钮：先保留当前选区，点击时读取选中文字后再提交
+      if (target instanceof Element && target.closest('[data-keep-text-selection]')) return
       finishRef.current(true)
     }
     document.addEventListener('mousedown', onOutsideStart, true)
@@ -404,7 +624,10 @@ export function InlineEditor({ id, initial, rich }: Props) {
       if (e.shiftKey) {
         e.preventDefault()
         const el = rootRef.current
-        if (el) insertTextAtSelection(el, '\n')
+        if (el) {
+          insertTextAtSelection(el, '\n')
+          syncFoldAnchors(el)
+        }
         refreshFromSelection()
         return
       }
@@ -464,7 +687,26 @@ export function InlineEditor({ id, initial, rich }: Props) {
     }
     const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')
     if (!text) return
-    if (insertTextAtSelection(el, text)) refreshFromSelection()
+    if (insertTextAtSelection(el, text)) {
+      syncFoldAnchors(el)
+      refreshFromSelection()
+    }
+  }
+
+  /** 复制范围包含折叠占位条时，用完整文本（含隐藏内容、不含占位条文案）写剪贴板 */
+  const onCopy = (e: ReactClipboardEvent<HTMLDivElement>) => {
+    const el = rootRef.current
+    if (!el) return
+    const sel = getSelectionOffsets(el)
+    if (!sel || sel.collapsed) return
+    const runs = readRunsFromDom(el)
+    if (!runsText(runs).slice(sel.start, sel.end).includes(FOLD_ANCHOR)) return
+    const full = composeFullRuns(runs, foldsRef.current)
+    const copied = runsText(
+      runsInRange(full.runs, full.mapOffset(sel.start), full.mapOffset(sel.end)),
+    )
+    e.preventDefault()
+    e.clipboardData.setData('text/plain', copied)
   }
 
   return (
@@ -480,14 +722,20 @@ export function InlineEditor({ id, initial, rich }: Props) {
         aria-label="编辑文字"
         dangerouslySetInnerHTML={{ __html: initialHtml }}
         onBlur={onBlur}
+        onCopy={onCopy}
         onInput={() => {
-          if (!composingRef.current && readyRef.current) refreshFromSelection()
+          if (composingRef.current) return
+          const el = rootRef.current
+          if (el) syncFoldAnchors(el)
+          if (readyRef.current) refreshFromSelection()
         }}
         onCompositionStart={() => {
           composingRef.current = true
         }}
         onCompositionEnd={() => {
           composingRef.current = false
+          const el = rootRef.current
+          if (el) syncFoldAnchors(el)
           if (readyRef.current) refreshFromSelection()
         }}
         onPaste={onPaste}
@@ -496,7 +744,18 @@ export function InlineEditor({ id, initial, rich }: Props) {
           if (composingRef.current || !readyRef.current) return
           refreshFromSelection()
         }}
-        onMouseDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => {
+          e.stopPropagation()
+          const target = e.target as Element | null
+          const chip = target && typeof target.closest === 'function' ? target.closest('[data-ce-ui="fold"]') : null
+          if (chip && rootRef.current?.contains(chip)) {
+            // 点击占位条仅展开对应标题，不移动光标、不退出编辑
+            e.preventDefault()
+            const foldId = Number(chip.getAttribute('data-ce-fold'))
+            const index = foldsRef.current.findIndex((fold) => fold.id === foldId)
+            if (index >= 0) expandFoldAt(index)
+          }
+        }}
         onMouseUp={() => {
           readyRef.current = true
           refreshFromSelection()
@@ -513,10 +772,12 @@ export function InlineEditor({ id, initial, rich }: Props) {
             swatches={swatches}
             paletteOpen={paletteOpen}
             numbering={numbering}
+            heading={headingInfo}
             onTogglePalette={togglePalette}
             onToggleStyle={toggleStyle}
             onApplyPatch={applyPatch}
             onApplyNumbering={applyNumbering}
+            onApplyHeading={applyHeading}
             onClearFormat={clearFormat}
             onRefocus={refocus}
           />,

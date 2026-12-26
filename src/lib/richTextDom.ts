@@ -1,5 +1,5 @@
 import type { TextRun } from '../types'
-import { mergeRuns, runsText } from './richText'
+import { FOLD_ANCHOR, mergeRuns, runsText } from './richText'
 
 /**
  * contentEditable 富文本编辑的 DOM 读写辅助：
@@ -59,6 +59,11 @@ export function readRunsFromDom(root: Node): TextRun[] {
       push('\n', style)
       return
     }
+    // 标题折叠占位条：在 runs 中视为 1 个锚点字符（不读取其显示文字），便于偏移与变换保持一致
+    if (el.getAttribute('data-ce-ui') === 'fold') {
+      push(FOLD_ANCHOR, {})
+      return
+    }
     const nextStyle = parseStyleElement(el, style)
     // 粘贴等极端情况下可能出现的块级结构：按换行保留
     const isBlock = tag === 'div' || tag === 'p'
@@ -116,41 +121,61 @@ interface TextPoint {
   offset: number
 }
 
+/** 折叠占位条在文本偏移中按 1 个锚点字符计（内部显示文字不计入） */
+function isFoldUi(el: Element): boolean {
+  return el.getAttribute('data-ce-ui') === 'fold'
+}
+
 function locateOffset(root: HTMLElement, target: number): TextPoint {
   let total = 0
   let lastText: Text | null = null
-  // 文本节点按字符数计，<br> 按 1 个换行字符计（与序列化规则一致）
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
-    acceptNode(node) {
-      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT
-      if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === 'BR') {
-        return NodeFilter.FILTER_ACCEPT
-      }
-      return NodeFilter.FILTER_SKIP
-    },
-  })
-  let node: Node | null = walker.nextNode()
-  while (node) {
+  let result: TextPoint | null = null
+
+  const visit = (node: Node): boolean => {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent || ''
       const len = text.length
       if (target <= total + len) {
-        return { node, offset: Math.max(0, Math.min(len, target - total)) }
+        result = { node, offset: Math.max(0, Math.min(len, target - total)) }
+        return true
       }
       total += len
       lastText = node as Text
-    } else {
-      const parent = node.parentNode
+      return false
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false
+    const el = node as Element
+    // 文本节点按字符数计；<br> 与折叠占位条各按 1 个字符计（与序列化规则一致）
+    if (el.tagName === 'BR' || isFoldUi(el)) {
+      const parent = el.parentNode
       if (parent) {
-        const index = Array.prototype.indexOf.call(parent.childNodes, node)
-        if (target <= total) return { node: parent, offset: index }
-        if (target <= total + 1) return { node: parent, offset: index + 1 }
+        const index = Array.prototype.indexOf.call(parent.childNodes, el)
+        if (target <= total) {
+          result = { node: parent, offset: index }
+          return true
+        }
+        if (target <= total + 1) {
+          result = { node: parent, offset: index + 1 }
+          return true
+        }
       }
       total += 1
+      return false
     }
-    node = walker.nextNode()
+    for (const child of Array.from(node.childNodes)) {
+      if (visit(child)) return true
+    }
+    return false
   }
-  if (lastText) return { node: lastText, offset: (lastText.textContent || '').length }
+
+  for (const child of Array.from(root.childNodes)) {
+    if (visit(child)) break
+  }
+  if (result) return result
+  if (lastText) {
+    const node = lastText as Text
+    return { node, offset: (node.textContent || '').length }
+  }
   return { node: root, offset: 0 }
 }
 
@@ -220,8 +245,11 @@ function hasContentAfter(root: HTMLElement, range: Range): boolean {
   const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
       if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT
-      if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === 'BR') {
-        return NodeFilter.FILTER_ACCEPT
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as Element
+        if (el.tagName === 'BR') return NodeFilter.FILTER_ACCEPT
+        // 折叠占位条不算“光标之后的可见内容”，整棵跳过
+        if (isFoldUi(el)) return NodeFilter.FILTER_REJECT
       }
       return NodeFilter.FILTER_SKIP
     },

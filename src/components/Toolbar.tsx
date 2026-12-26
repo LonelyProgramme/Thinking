@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   Magnet,
   Redo2,
+  Search,
   Trash2,
   Undo2,
   Workflow,
@@ -23,6 +24,8 @@ import {
 import type { LayoutDirection } from '../lib/layout'
 import { formatTime } from '../lib/format'
 import { useEditorStore, type AlignType } from '../store/editorStore'
+import { useSearchStore } from '../store/searchStore'
+import { KeywordLinkControl } from './KeywordLinkControl'
 
 interface Props {
   onBack: () => void
@@ -85,6 +88,8 @@ export function Toolbar({
   const deleteSelected = useEditorStore((s) => s.deleteSelected)
   const addMindChild = useEditorStore((s) => s.addMindChild)
   const setMindStructure = useEditorStore((s) => s.setMindStructure)
+  const openSearch = useSearchStore((s) => s.openSearch)
+  const searchOpen = useSearchStore((s) => s.open)
 
   const isMind = doc?.type === 'mind'
   const structure = doc?.mindStructure || 'both'
@@ -110,6 +115,7 @@ export function Toolbar({
             {dirty ? '未保存' : savedAt ? `已保存 ${formatTime(savedAt)}` : ''}
           </span>
         </div>
+        {isMind && <KeywordLinkControl />}
       </div>
 
       <div className="toolbar-center">
@@ -168,6 +174,14 @@ export function Toolbar({
         {isMind && (
           <>
             <span className="toolbar-divider" />
+            <button
+              className={`icon-btn toolbar-search-btn ${searchOpen ? 'active' : ''}`}
+              onClick={() => openSearch()}
+              title="搜索主题与内容块 Ctrl+F（选中已开启分支搜索的主题时默认只搜该分支）"
+              aria-label="搜索主题内容"
+            >
+              <Search size={17} />
+            </button>
             <div className="segmented segmented-toolbar">
               <button
                 className={structure === 'both' ? 'active' : ''}

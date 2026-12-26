@@ -1,15 +1,19 @@
-import { useEffect, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Handle, Position, useReactFlow, type NodeProps } from '@xyflow/react'
-import type { MindNodeType } from '../types'
+import { Link2, Search } from 'lucide-react'
+import type { MindLinkAnchor, MindNodeType } from '../types'
 import type { MindDropPosition } from '../lib/mindMove'
+import { buildMindOutline } from '../lib/mindOutline'
+import { anchorQuickLabel, shortNodeTitle, type LinkTargetRef } from '../lib/mindLinks'
 import { clampMindNodeWidth } from '../lib/mindSizing'
 import { getMindBlocks } from '../lib/mindBlocks'
 import { prepareImageFile } from '../lib/mindImage'
 import { useEditorStore } from '../store/editorStore'
+import { useSearchStore } from '../store/searchStore'
 import { InlineEditor } from './InlineEditor'
 import { MindBlocks } from './MindBlocks'
-import { RichText } from './RichText'
+import { MindOutlineText } from './MindOutlineText'
 
 interface WidthDragState {
   pointerId: number
@@ -91,7 +95,15 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
   const finishMindResize = useEditorStore((s) => s.finishMindResize)
   const addMindImageBlock = useEditorStore((s) => s.addMindImageBlock)
   const moveMindNode = useEditorStore((s) => s.moveMindNode)
+  const collapseAllMindHeadings = useEditorStore((s) => s.collapseAllMindHeadings)
+  const expandAllMindHeadings = useEditorStore((s) => s.expandAllMindHeadings)
+  const links = useEditorStore((s) => s.links)
+  const requestLinkJump = useEditorStore((s) => s.requestLinkJump)
+  const linkFlash = useEditorStore((s) => s.linkFlash)
   const docType = useEditorStore((s) => s.doc?.type)
+  const searchHighlight = useSearchStore((s) => (s.open && s.hitIds.includes(id) ? s.query : ''))
+  const isSearchCurrent = useSearchStore((s) => s.open && s.activeNodeId === id)
+  const openSearch = useSearchStore((s) => s.openSearch)
   const reactFlow = useReactFlow()
 
   const rootRef = useRef<HTMLDivElement>(null)
@@ -107,6 +119,55 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
   const blocks = getMindBlocks(data)
   const hasBlocks = blocks.length > 0
   const hasText = Boolean(data.label)
+  const isSearchHit = searchHighlight !== ''
+  const outline = useMemo(
+    () =>
+      buildMindOutline({
+        label: data.label,
+        headingOverrides: data.headingOverrides,
+        foldedHeadings: data.foldedHeadings,
+      }),
+    [data.label, data.headingOverrides, data.foldedHeadings],
+  )
+  const hasOutlineFold = outline.hasFoldable
+  const hasFoldedHeading = outline.foldedKeys.length > 0
+  const nodeTitle = useMemo(() => shortNodeTitle(data.label, 14), [data.label])
+  const nodeSourceLabel = useMemo(() => shortNodeTitle(data.label, 18), [data.label])
+  // 本主题标题 / 关键字 / 主题级锚点上挂的双向链接（用于渲染链环、关键字链接与关联胶囊）
+  const linkMarkers = useMemo(() => {
+    const headingMap = new Map<string, LinkTargetRef[]>()
+    const keywordMap = new Map<string, LinkTargetRef[]>()
+    const nodeTargets: LinkTargetRef[] = []
+    for (const link of links) {
+      const pairs: Array<[MindLinkAnchor, MindLinkAnchor]> = [
+        [link.a, link.b],
+        [link.b, link.a],
+      ]
+      for (const [self, other] of pairs) {
+        if (self.nodeId !== id) continue
+        const ref: LinkTargetRef = {
+          linkId: link.id,
+          target: other,
+          targetLabel: anchorQuickLabel(other),
+        }
+        const keyword = self.keyword?.trim()
+        if (keyword) {
+          const list = keywordMap.get(keyword) ?? []
+          list.push(ref)
+          keywordMap.set(keyword, list)
+        } else if (self.headingKey) {
+          const list = headingMap.get(self.headingKey) ?? []
+          list.push(ref)
+          headingMap.set(self.headingKey, list)
+        } else {
+          nodeTargets.push(ref)
+        }
+      }
+    }
+    return { headingMap, keywordMap, nodeTargets }
+  }, [links, id])
+  const flashHere = linkFlash?.nodeId === id ? linkFlash : null
+  const nodeFlash = Boolean(flashHere && !flashHere.headingKey && !flashHere.keyword)
   const sizingNode = { data: { ...data, level } }
   // 手动宽度不低于内容实际宽度（不换行宽度），上限不限
   const customWidth =
@@ -291,7 +352,7 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
         customWidth != null ? 'has-width' : ''
       } ${hasBlocks ? 'has-blocks' : ''} ${dropActive ? 'is-drop-target' : ''} ${
         reordering ? 'is-reordering' : ''
-      }`}
+      } ${isSearchHit ? 'is-search-hit' : ''} ${isSearchCurrent ? 'is-search-current' : ''}`}
       style={{
         ...(customWidth != null ? { width: customWidth } : {}),
         ...(dragShift ? { transform: `translate(${dragShift.dx}px, ${dragShift.dy}px)` } : {}),
@@ -309,8 +370,55 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
       <Handle type="target" position={Position.Left} id="left-target" className="mind-handle" />
       <Handle type="source" position={Position.Right} id="right-source" className="mind-handle" />
       <Handle type="target" position={Position.Right} id="right-target" className="mind-handle" />
+      {!editing && hasOutlineFold && (
+        <div
+          className="mind-outline-quick nodrag nopan"
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            aria-label="全部折叠标题"
+            title="折叠本主题所有标题下的内容"
+            onClick={(e) => {
+              e.stopPropagation()
+              collapseAllMindHeadings(id)
+            }}
+          >
+            全部折叠
+          </button>
+          <button
+            type="button"
+            aria-label="全部展开标题"
+            title="展开本主题所有标题下的内容"
+            disabled={!hasFoldedHeading}
+            onClick={(e) => {
+              e.stopPropagation()
+              expandAllMindHeadings(id)
+            }}
+          >
+            全部展开
+          </button>
+        </div>
+      )}
+      {data.searchEnabled === true && (
+        <button
+          type="button"
+          className="mind-search-badge nodrag nopan"
+          title="搜索此分支（只搜索这个主题及其子主题）Ctrl+F"
+          aria-label="搜索此分支"
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation()
+            openSearch({ scopeId: id, includeChildren: true })
+          }}
+        >
+          <Search size={11} />
+        </button>
+      )}
       <div
-        className="mind-node-body"
+        className={`mind-node-body${nodeFlash ? ' is-link-flash' : ''}`}
         style={{
           background: data.fill,
           color: data.color,
@@ -320,11 +428,57 @@ export function MindNodeView({ id, data, selected }: NodeProps<MindNodeType>) {
         }}
       >
         {editing ? (
-          <InlineEditor id={id} initial={data.label} rich={data.rich} />
+          <InlineEditor
+            id={id}
+            initial={data.label}
+            rich={data.rich}
+            headingOverrides={data.headingOverrides}
+            foldedHeadings={data.foldedHeadings}
+          />
         ) : hasText || !hasBlocks ? (
-          <RichText label={data.label} rich={data.rich} />
+          <MindOutlineText
+            nodeId={id}
+            outline={outline}
+            rich={data.rich}
+            highlight={isSearchHit ? searchHighlight : undefined}
+            autoExpandQuery={isSearchCurrent ? searchHighlight : undefined}
+            nodeTitle={nodeTitle}
+            headingLinkTargets={linkMarkers.headingMap}
+            keywordLinkTargets={linkMarkers.keywordMap}
+            flashHeadingKey={flashHere?.headingKey}
+            flashKeyword={flashHere?.keyword}
+          />
         ) : null}
-        {hasBlocks && <MindBlocks nodeId={id} blocks={blocks} hasText={hasText || editing} />}
+        {hasBlocks && (
+          <MindBlocks
+            nodeId={id}
+            blocks={blocks}
+            hasText={hasText || editing}
+            highlight={isSearchHit ? searchHighlight : undefined}
+          />
+        )}
+        {!editing && linkMarkers.nodeTargets.length > 0 && (
+          <div className="mind-node-links nodrag nopan">
+            {linkMarkers.nodeTargets.map((ref) => (
+              <button
+                key={ref.linkId}
+                type="button"
+                className="mind-link-chip"
+                title={`双向链接 · 跳转到 ${ref.targetLabel}`}
+                aria-label={`双向链接：跳转到 ${ref.targetLabel}`}
+                onPointerDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  requestLinkJump(ref.target, nodeSourceLabel)
+                }}
+              >
+                <Link2 size={10} strokeWidth={2.4} aria-hidden="true" />
+                <span>{ref.targetLabel}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       {selected && !editing && (
         <div

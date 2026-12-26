@@ -8,6 +8,7 @@ import {
   type RunStylePatch,
 } from '../lib/richText'
 import type { MindNumberFormat } from '../lib/mindNumbering'
+import type { HeadingApplyAction, SelectionHeadingInfo } from '../lib/mindOutline'
 
 export interface ToolbarAnchor {
   /** 工具栏水平中心（已夹在视口内） */
@@ -33,11 +34,15 @@ interface Props {
   paletteOpen: boolean
   /** 选中段落当前的编号格式（一致时高亮对应按钮） */
   numbering: MindNumberFormat | null
+  /** 选中段落当前的标题状态 */
+  heading: SelectionHeadingInfo
   onTogglePalette: () => void
   onToggleStyle: (key: RunStyleKey) => void
   onApplyPatch: (patch: RunStylePatch, restoreFocus: boolean) => void
   /** 给选中文字所在段落添加编号；传 null 清除编号前缀 */
   onApplyNumbering: (format: MindNumberFormat | null) => void
+  /** 把选中段落设为标题 / 取消标题 / 恢复自动识别 */
+  onApplyHeading: (action: HeadingApplyAction) => void
   onClearFormat: () => void
   onRefocus: () => void
 }
@@ -50,6 +55,7 @@ const NUMBER_OPTIONS: { format: MindNumberFormat; label: string; title: string; 
 ]
 const TOOLBAR_HEIGHT = 44
 const PALETTE_HEIGHT = 336
+const HEADING_MENU_HEIGHT = 252
 
 function clampAlphaPercent(raw: string): number {
   const value = parseFloat(raw)
@@ -68,16 +74,35 @@ export function SelectionToolbar({
   swatches,
   paletteOpen,
   numbering,
+  heading,
   onTogglePalette,
   onToggleStyle,
   onApplyPatch,
   onApplyNumbering,
+  onApplyHeading,
   onClearFormat,
   onRefocus,
 }: Props) {
   const current = parseCssColor(styles.color)
   const [hexDraft, setHexDraft] = useState((current?.hex.slice(1) ?? 'FFFFFF').toUpperCase())
   const [alphaDraft, setAlphaDraft] = useState(String(Math.round((current?.alpha ?? 1) * 100)))
+  const [headingOpen, setHeadingOpen] = useState(false)
+
+  // 选区/标题状态真正变化（或工具栏位置变化）时才收起标题菜单；
+  // 用内容签名比较，避免 selectionchange 重建对象导致菜单刚打开就被关闭
+  const headingMenuKey = [
+    heading.allHeading ? '1' : '0',
+    heading.level ?? '',
+    heading.mixed ? '1' : '0',
+    heading.selection.map((p) => `${p.index}:${p.key}`).join(','),
+    anchor.left,
+    anchor.top,
+    anchor.placement,
+  ].join('|')
+
+  useEffect(() => {
+    setHeadingOpen(false)
+  }, [headingMenuKey])
 
   // 调色板打开或选区颜色变化（点色块、原生取色器等）时同步输入框
   useEffect(() => {
@@ -106,6 +131,29 @@ export function SelectionToolbar({
       : anchor.top - 12 >= PALETTE_HEIGHT
         ? 'above'
         : 'below'
+  const headingSide: 'above' | 'below' =
+    anchor.placement === 'above'
+      ? anchor.top - TOOLBAR_HEIGHT - 12 >= HEADING_MENU_HEIGHT
+        ? 'above'
+        : 'below'
+      : anchor.top - 12 >= HEADING_MENU_HEIGHT
+        ? 'above'
+        : 'below'
+  const headingAny = heading.selection.some((p) => p.headingLevel !== null)
+  const headingHasOverride = heading.selection.some((p) => p.overrideLevel !== null)
+  const headingUniform = heading.allHeading && !heading.mixed && heading.level !== null
+  const headingStatus = heading.allHeading
+    ? heading.mixed || heading.level === null
+      ? '多级标题'
+      : `${heading.level} 级标题`
+    : headingAny
+      ? '部分为标题'
+      : '正文'
+  const closeHeadingMenu = () => setHeadingOpen(false)
+  const toggleHeadingMenu = () => {
+    if (paletteOpen) onTogglePalette()
+    setHeadingOpen((open) => !open)
+  }
 
   const applyHex = (hexRaw: string, alphaPercent: number, restoreFocus: boolean) => {
     const parsed = parseCssColor(hexRaw.startsWith('#') ? hexRaw : `#${hexRaw}`)
@@ -216,7 +264,10 @@ export function SelectionToolbar({
           aria-expanded={paletteOpen}
           title="文字颜色"
           onMouseDown={preventBlur}
-          onClick={onTogglePalette}
+          onClick={() => {
+            setHeadingOpen(false)
+            onTogglePalette()
+          }}
         >
           <span className="rt-color-dot" style={{ background: styles.color }} />
         </button>
@@ -246,6 +297,83 @@ export function SelectionToolbar({
         >
           清除编号
         </button>
+        <span className="rt-divider" />
+        <div className="rt-heading">
+          <button
+            type="button"
+            className={`rt-btn rt-heading-btn ${headingAny ? 'active' : ''}`}
+            aria-label="标题级别"
+            aria-haspopup="menu"
+            aria-expanded={headingOpen}
+            title="把所选段落设为标题（会随编号自动识别，也可在这里手动修改）"
+            onMouseDown={preventBlur}
+            onClick={toggleHeadingMenu}
+          >
+            <span>{headingUniform && heading.level ? `H${heading.level}` : '标题'}</span>
+            <ChevronDown size={12} />
+          </button>
+          {headingOpen && (
+            <div
+              className="rt-heading-menu"
+              data-side={headingSide}
+              role="menu"
+              aria-label="标题级别"
+            >
+              <div className="rt-heading-status">
+                已选 {heading.selection.length} 段 · {headingStatus}
+              </div>
+              {([1, 2, 3] as const).map((level) => (
+                <button
+                  key={level}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={headingUniform && heading.level === level}
+                  className={`rt-heading-item${headingUniform && heading.level === level ? ' active' : ''}`}
+                  onMouseDown={preventBlur}
+                  onClick={() => {
+                    closeHeadingMenu()
+                    onApplyHeading(level)
+                  }}
+                >
+                  <span className="rt-h-badge">{`H${level}`}</span>
+                  <span className="rt-h-name">{`${level} 级标题`}</span>
+                  <span className={`rt-h-sample rt-h${level}`}>标题</span>
+                </button>
+              ))}
+              <div className="rt-menu-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rt-heading-item rt-heading-plain"
+                disabled={!headingAny}
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  closeHeadingMenu()
+                  onApplyHeading(0)
+                }}
+              >
+                取消标题
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rt-heading-item rt-heading-plain"
+                disabled={!headingHasOverride}
+                title="清除手动设置，恢复按编号自动识别"
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  closeHeadingMenu()
+                  onApplyHeading('auto')
+                }}
+              >
+                恢复自动识别
+              </button>
+              <div className="rt-heading-tip">
+                自动识别「7 包」「1.1 概述」「一、背景」等编号行；再次点击同级标题可取消
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {paletteOpen && (

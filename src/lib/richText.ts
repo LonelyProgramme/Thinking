@@ -21,6 +21,9 @@ export interface RunStylePatch {
 
 const STYLE_KEYS = ['bold', 'italic', 'underline', 'strikethrough', 'color', 'fontSize'] as const
 
+/** 内联编辑期折叠锚点占位字符（仅存在于编辑 DOM / runs，不会写入节点数据） */
+export const FOLD_ANCHOR = '\uFFFC'
+
 export function runsFromLabel(label: string): TextRun[] {
   return label ? [{ text: label }] : []
 }
@@ -230,25 +233,25 @@ function cssAttr(value: string): string {
  * 生成 contentEditable 内部 HTML（只输出局部覆盖样式，其余继承编辑区整体样式）；
  * 文本里的 \n 输出为 <br>，保证换行后的光标与输入行为正常。
  */
+export function runToHtml(run: TextRun): string {
+  if (!hasRunStyle(run)) return textToHtml(run.text)
+  const styles: string[] = []
+  if (run.color !== undefined) styles.push(`color:${cssAttr(run.color)}`)
+  if (run.fontSize !== undefined) styles.push(`font-size:${run.fontSize}px`)
+  if (run.bold !== undefined) styles.push(`font-weight:${run.bold ? 700 : 400}`)
+  if (run.italic !== undefined) styles.push(`font-style:${run.italic ? 'italic' : 'normal'}`)
+  if (run.underline !== undefined || run.strikethrough !== undefined) {
+    const lines: string[] = []
+    if (run.underline) lines.push('underline')
+    if (run.strikethrough) lines.push('line-through')
+    styles.push(`text-decoration-line:${lines.length ? lines.join(' ') : 'none'}`)
+  }
+  if (!styles.length) return textToHtml(run.text)
+  return `<span style="${styles.join(';')}">${textToHtml(run.text)}</span>`
+}
+
 export function runsToHtml(runs: TextRun[]): string {
-  return runs
-    .map((run) => {
-      if (!hasRunStyle(run)) return textToHtml(run.text)
-      const styles: string[] = []
-      if (run.color !== undefined) styles.push(`color:${cssAttr(run.color)}`)
-      if (run.fontSize !== undefined) styles.push(`font-size:${run.fontSize}px`)
-      if (run.bold !== undefined) styles.push(`font-weight:${run.bold ? 700 : 400}`)
-      if (run.italic !== undefined) styles.push(`font-style:${run.italic ? 'italic' : 'normal'}`)
-      if (run.underline !== undefined || run.strikethrough !== undefined) {
-        const lines: string[] = []
-        if (run.underline) lines.push('underline')
-        if (run.strikethrough) lines.push('line-through')
-        styles.push(`text-decoration-line:${lines.length ? lines.join(' ') : 'none'}`)
-      }
-      if (!styles.length) return textToHtml(run.text)
-      return `<span style="${styles.join(';')}">${textToHtml(run.text)}</span>`
-    })
-    .join('')
+  return runs.map((run) => runToHtml(run)).join('')
 }
 
 // ==================== 颜色解析 ====================

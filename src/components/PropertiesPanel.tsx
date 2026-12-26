@@ -1,13 +1,17 @@
 import { useEffect, useState } from 'react'
 import { MarkerType } from '@xyflow/react'
-import { Plus, Trash2 } from 'lucide-react'
+import { Plus, Search, Trash2 } from 'lucide-react'
 import type { FlowNodeData, MindNodeData, NodeShape } from '../types'
 import { SHAPE_DEFS } from '../lib/shapes'
 import { MIND_NUMBER_FORMATS } from '../lib/mindNumbering'
 import { MIND_MIN_WIDTH, clampMindWidth, minMindNodeWidth } from '../lib/mindSizing'
 import { getMindBlocks } from '../lib/mindBlocks'
+import type { MindOutlineNodeData } from '../lib/mindOutline'
 import { MindBlocksPanel } from './MindBlocksPanel'
+import { MindLinksPanel } from './MindLinksPanel'
+import { MindOutlinePanel } from './MindOutlinePanel'
 import { useEditorStore } from '../store/editorStore'
+import { useSearchStore } from '../store/searchStore'
 
 const FLOW_SHAPES = SHAPE_DEFS.filter((s) => s.category === 'flow')
 const BASIC_SHAPES = SHAPE_DEFS.filter((s) => s.category === 'basic')
@@ -108,6 +112,8 @@ export function PropertiesPanel() {
   const addMindChild = useEditorStore((s) => s.addMindChild)
   const addMindSibling = useEditorStore((s) => s.addMindSibling)
   const numberMindChildren = useEditorStore((s) => s.numberMindChildren)
+  const setMindSearchEnabled = useEditorStore((s) => s.setMindSearchEnabled)
+  const openSearch = useSearchStore((s) => s.openSearch)
 
   const node = nodes.find((n) => n.id === selectedNodeId)
   const edge = edges.find((e) => e.id === selectedEdgeId)
@@ -129,6 +135,7 @@ export function PropertiesPanel() {
     const level = (node.data.level as number) ?? 0
     const mindAlign: NonNullable<MindNodeData['textAlign']> =
       (node.data as MindNodeData).textAlign ?? 'left'
+    const searchEnabled = (node.data as MindNodeData).searchEnabled === true
     const patch = (value: Record<string, unknown>) => updateNode(node.id, value)
     const fillColor = data.fill === 'transparent' ? '#ffffff' : data.fill
     // 思维导图宽度按层级生效：下限取同层级所有主题中最大的内容实际宽度，保证整层等宽
@@ -146,6 +153,20 @@ export function PropertiesPanel() {
 
     return (
       <div className="panel-content">
+        {!isFlow && (
+          <>
+            <MindLinksPanel
+              key={`links-${node.id}`}
+              nodeId={node.id}
+              data={node.data as unknown as MindOutlineNodeData}
+            />
+            <MindOutlinePanel
+              key={node.id}
+              nodeId={node.id}
+              data={node.data as unknown as MindOutlineNodeData}
+            />
+          </>
+        )}
         <div className="panel-heading">
           <span>{isFlow ? '图形样式' : '主题样式'}</span>
           {!isFlow && <span className="panel-badge">第 {level + 1} 级</span>}
@@ -251,6 +272,33 @@ export function PropertiesPanel() {
               nodeId={node.id}
               blockCount={getMindBlocks(node.data as Record<string, unknown>).length}
             />
+            <div className="panel-heading spaced">
+              <span>分支搜索</span>
+              {searchEnabled && <span className="panel-badge">已开启</span>}
+            </div>
+            <label className="checkbox-field">
+              <input
+                type="checkbox"
+                checked={searchEnabled}
+                onChange={(e) => setMindSearchEnabled(node.id, e.target.checked)}
+              />
+              <span>为此主题添加搜索功能</span>
+            </label>
+            <div className="button-row">
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                onClick={() => openSearch({ scopeId: node.id, includeChildren: true })}
+                title="打开搜索栏，只在这个主题及其子主题中搜索"
+              >
+                <Search size={14} /> 搜索此分支
+              </button>
+            </div>
+            <p className="panel-hint">
+              {searchEnabled
+                ? '主题左上角已显示搜索图标，点击只搜该分支；顶部搜索栏（Ctrl+F）的范围下拉也可选择此主题，并切换「仅当前主题 / 含子主题」。'
+                : '添加后主题左上角会出现搜索图标，点击只搜索这个主题及其子主题，不影响其他分支；搜索不会移动到其他分支。'}
+            </p>
           </>
         )}
 
